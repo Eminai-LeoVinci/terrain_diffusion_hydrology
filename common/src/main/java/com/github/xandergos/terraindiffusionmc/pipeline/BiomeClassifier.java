@@ -563,8 +563,14 @@ public final class BiomeClassifier {
         boolean warm = temp >= 20f && temp < 26f;
         boolean hot = temp >= 26f;
 
-        // Keep the previous fix: high/cold open terrain must not remain ordinary plains.
-        if (hasSnow || cold || (highland && temp < 6.5f)) {
+        // Tuning-2: the broad plains-to-snow override was the biggest cause of the
+        // "snow goes on for miles before the first mountain" effect. `cold` (temp<5)
+        // alone — with no elevation requirement — used to flip PLAINS to SNOWY_PLAINS
+        // across vast cold-lowland sheets, and the highland-temp gate at 6.5 swept
+        // most of the mid-altitude band into snow too. Now: ground snow still wins,
+        // cold must come with at least upland (altM>260) to count, and the highland
+        // gate drops from 6.5 to 4.5 so only genuinely cold highlands auto-snow.
+        if (hasSnow || (cold && upland) || (highland && temp < 4.5f)) {
             if (treeMoisture > 0.42f || effTreeMoisture > 0.28f || precip > 420f) {
                 float taigaShare = clamp01((treeMoisture - 0.30f) / 0.55f)
                         + 0.18f * clamp01((precip - 420f) / 520f);
@@ -693,8 +699,12 @@ public final class BiomeClassifier {
         // High open areas near cold climates should not stay as ordinary plains. This is a final
         // safety pass, not a fallback: it only upgrades already-selected open/forest biomes when
         // altitude and local lapse-rate make the biome visibly alpine/cold.
-        boolean coldHighland = temp < 6.5f && precip > 90f
-                && (altM > 900f || alpinePressure > 0.35f || hasSnow);
+        // Tuning-2: pull the temp threshold from 6.5 to 5.0 and the altM threshold
+        // from 900 to 1100 so forests/taigas only flip to snowy variants in genuinely
+        // cold high zones, not across broad mid-altitude bands. hasSnow still forces
+        // conversion wherever the ground is actually snowy.
+        boolean coldHighland = temp < 5.0f && precip > 90f
+                && (altM > 1100f || alpinePressure > 0.40f || hasSnow);
         if (!coldHighland) {
             return biome;
         }
@@ -705,11 +715,15 @@ public final class BiomeClassifier {
 
         if (biome == FOREST || biome == BIRCH_FOREST || biome == FLOWER_FOREST
                 || biome == OLD_GROWTH_BIRCH_FOREST) {
-            return temp < 4.5f || altM > 1250f ? SNOWY_TAIGA : TAIGA;
+            // Tuning-2: was temp<4.5 || altM>1250 — prefer TAIGA over SNOWY_TAIGA
+            // more often so the cold-forest band reads as taiga, not snowy taiga.
+            return temp < 3.0f || altM > 1500f ? SNOWY_TAIGA : TAIGA;
         }
 
         if ((biome == TAIGA || biome == OLD_GROWTH_PINE_TAIGA || biome == OLD_GROWTH_SPRUCE_TAIGA)
-                && (temp < 2.5f || altM > 1250f || hasSnow)) {
+                && (temp < 1.5f || altM > 1500f || hasSnow)) {
+            // Tuning-2: was temp<2.5 || altM>1250 — keep mid-altitude cold taigas
+            // as their pine/spruce variants instead of folding into snowy_taiga.
             return SNOWY_TAIGA;
         }
 
