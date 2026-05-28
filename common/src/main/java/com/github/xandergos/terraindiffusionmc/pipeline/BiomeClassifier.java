@@ -294,7 +294,11 @@ public final class BiomeClassifier {
                             biome = MEADOW;
                         }
                     } else if (treesSparse || treesForest) {
-                        if (cool && moist && stablePrecip) biome = CHERRY_GROVE;
+                        if (cool && moist && stablePrecip) {
+                            // Tuning-4: dissolve cherry grove into taiga at its edges (patchy).
+                            float cherryShare = clamp01((60f - pCV) / 20f);
+                            biome = mix(TAIGA, CHERRY_GROVE, cherryShare, finePattern);
+                        }
                         else if ((cold || cool) && (dry || alpinePressure > 0.45f)) {
                             biome = mix(MEADOW, TAIGA, clamp01((treeMoisture - 0.28f) / 0.50f), edgePattern);
                         } else biome = mix(PLAINS, TAIGA, clamp01((effTreeMoisture - 0.20f) / 0.45f), edgePattern);
@@ -353,23 +357,50 @@ public final class BiomeClassifier {
                     } else if (treesSparse || treesForest) {
                         if (hot) {
                             if (semiDry) biome = SAVANNA;
-                            else if (saturated && lowland && stablePrecip) biome = BAMBOO_JUNGLE;
-                            else biome = SPARSE_JUNGLE;
+                            else {
+                                // Tuning-4: feather bamboo <-> sparse jungle (patchy). Bamboo stays lowland-gated.
+                                float bambooShare = lowland
+                                        ? Math.max(clamp01((treeMoisture - 1.30f) / 0.30f),
+                                                clamp01((precip - 1500f) / 300f)) * clamp01((70f - pCV) / 20f)
+                                        : 0f;
+                                biome = mix(SPARSE_JUNGLE, BAMBOO_JUNGLE, bambooShare, finePattern);
+                            }
                         } else if (warm) {
                             if (semiDry && highland && !slopeMedium && !seasonalPrecip) biome = WOODED_BADLANDS;
                             else if (semiDry && seasonalPrecip) biome = chooseWarmDryOpenTransition(altM, temp, precip,
                                     treeMoisture, slope, edgePattern, finePattern, true);
-                            else if (veryMoist && lowland) biome = MANGROVE_SWAMP;
+                            else if (lowland && (treeMoisture >= 1.05f || precip > 1150f)) {
+                                // Tuning-4: granular mangrove edge instead of a hard veryMoist insert.
+                                // Dither mangrove into the would-be savanna/forest across the veryMoist boundary.
+                                float mangroveShare = Math.max(clamp01((treeMoisture - 1.05f) / 0.20f),
+                                        clamp01((precip - 1150f) / 200f));
+                                short warmAlt = (treesForest && !slopeMedium)
+                                        ? mix(SAVANNA, FOREST, forestShare, edgePattern) : SAVANNA;
+                                biome = mix(warmAlt, MANGROVE_SWAMP, mangroveShare, finePattern);
+                            }
                             else if (treesForest && !slopeMedium) biome = mix(SAVANNA, FOREST, forestShare, edgePattern);
                             else biome = SAVANNA;
                         } else if (temperate) {
                             if (slopeMedium) biome = WINDSWEPT_FOREST;
-                            else if (moist && stablePrecip && upland) biome = OLD_GROWTH_BIRCH_FOREST;
-                            else if (moist && stablePrecip) biome = FLOWER_FOREST;
-                            else if (stableTemp && !veryMoist && forestShare > 0.72f) biome = BIRCH_FOREST;
+                            else if (moist && stablePrecip) {
+                                // Tuning-4: feather old-growth-birch (upland) <-> flower forest across ~300m.
+                                float ogShare = clamp01((altM - 250f) / 100f);
+                                biome = mix(FLOWER_FOREST, OLD_GROWTH_BIRCH_FOREST, ogShare, edgePattern);
+                            }
+                            else if (stableTemp && !veryMoist) {
+                                // Tuning-4: feather birch forest in (patchy) as forest cover rises past ~0.72.
+                                short base = mix(PLAINS, FOREST, 0.20f + 0.55f * forestShare, edgePattern);
+                                float birchShare = clamp01((forestShare - 0.60f) / 0.24f);
+                                biome = mix(base, BIRCH_FOREST, birchShare, finePattern);
+                            }
                             else biome = mix(PLAINS, FOREST, 0.20f + 0.55f * forestShare, edgePattern);
                         } else if (cool || cold) {
-                            if (moist && stablePrecip && upland && cool) biome = CHERRY_GROVE;
+                            if (moist && stablePrecip && upland && cool) {
+                                // Tuning-4: dissolve cherry grove into taiga at its edges (patchy) instead of a
+                                // hard pCV/upland cut. Fades toward pCV 60 and the 300m upland edge.
+                                float cherryShare = clamp01((60f - pCV) / 20f) * clamp01((altM - 250f) / 150f);
+                                biome = mix(TAIGA, CHERRY_GROVE, cherryShare, finePattern);
+                            }
                             else if (dry || alpinePressure > 0.45f) {
                                 short openCool = (hasSnow || temp < 2f || (highland && temp < 5f)) ? SNOWY_PLAINS : PLAINS;
                                 biome = mix(openCool, TAIGA, clamp01((treeMoisture - 0.30f) / 0.48f), edgePattern);
@@ -379,9 +410,16 @@ public final class BiomeClassifier {
                         }
                     } else if (treesDense) {
                         if (hot) {
-                            biome = saturated && stablePrecip ? BAMBOO_JUNGLE : JUNGLE;
+                            // Tuning-4: dissolve bamboo into jungle in patches (finePattern) instead of a
+                            // hard saturated/pCV cut. Share ramps on saturation (treeMoisture/precip) AND pCV.
+                            float bambooShare = Math.max(clamp01((treeMoisture - 1.30f) / 0.30f),
+                                    clamp01((precip - 1500f) / 300f)) * clamp01((70f - pCV) / 20f);
+                            biome = mix(JUNGLE, BAMBOO_JUNGLE, bambooShare, finePattern);
                         } else if (warm && lowland) {
-                            biome = veryMoist ? MANGROVE_SWAMP : SWAMP;
+                            // Tuning-4: feather mangrove <-> swamp across the veryMoist boundary (patchy).
+                            float mangroveShare = Math.max(clamp01((treeMoisture - 1.05f) / 0.20f),
+                                    clamp01((precip - 1150f) / 200f));
+                            biome = mix(SWAMP, MANGROVE_SWAMP, mangroveShare, finePattern);
                         } else if (warm && semiDry && seasonalPrecip) {
                             biome = SAVANNA;
                         } else if (temperate) {
@@ -394,24 +432,44 @@ public final class BiomeClassifier {
                                 biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, edgePattern);
                             }
                             else if (veryMoist && stablePrecip) biome = DARK_FOREST;
-                            else if (moist && stableTemp && upland) biome = OLD_GROWTH_BIRCH_FOREST;
-                            else if (moist && stableTemp) biome = FLOWER_FOREST;
+                            else if (moist && stableTemp) {
+                                // Tuning-4: feather old-growth-birch (upland) <-> flower forest across ~300m,
+                                // and finger dark forest in from the veryMoist side so the dark-oak edge is
+                                // granular instead of a smooth contour (the image-2 seam).
+                                float ogShare = clamp01((altM - 250f) / 100f);
+                                short birchFlower = mix(FLOWER_FOREST, OLD_GROWTH_BIRCH_FOREST, ogShare, edgePattern);
+                                float darkShare = Math.max(clamp01((treeMoisture - 1.05f) / 0.20f),
+                                        clamp01((precip - 1150f) / 200f));
+                                biome = mix(birchFlower, DARK_FOREST, darkShare, finePattern);
+                            }
                             else biome = mix(PLAINS, FOREST, clamp01((effTreeMoisture - 0.70f) / 0.60f), edgePattern);
                         } else if (cool || cold) {
-                            if (veryMoist && !highlySeasonalTemp) biome = OLD_GROWTH_SPRUCE_TAIGA;
-                            else if (moist) biome = OLD_GROWTH_PINE_TAIGA;
+                            if (moist) {
+                                // Tuning-4: feather spruce (very moist) <-> pine taiga across the veryMoist edge.
+                                float spruceShare = highlySeasonalTemp ? 0f
+                                        : Math.max(clamp01((treeMoisture - 1.05f) / 0.20f),
+                                                clamp01((precip - 1150f) / 200f));
+                                biome = mix(OLD_GROWTH_PINE_TAIGA, OLD_GROWTH_SPRUCE_TAIGA, spruceShare, edgePattern);
+                            }
                             else biome = mix(PLAINS, TAIGA, clamp01((effTreeMoisture - 0.70f) / 0.60f), edgePattern);
                         } else {
                             biome = FOREST;
                         }
                     } else { // rainforest
                         if (hot || (warm && temp >= 18f && tStd < 5f)) {
-                            if (saturated && stablePrecip) biome = BAMBOO_JUNGLE;
-                            else biome = JUNGLE;
+                            // Tuning-4: feather bamboo <-> jungle (patchy) instead of a hard saturated/pCV cut.
+                            float bambooShare = Math.max(clamp01((treeMoisture - 1.30f) / 0.30f),
+                                    clamp01((precip - 1500f) / 300f)) * clamp01((70f - pCV) / 20f);
+                            biome = mix(JUNGLE, BAMBOO_JUNGLE, bambooShare, finePattern);
                         } else if (lowland) {
-                            biome = warm ? MANGROVE_SWAMP : SWAMP;
+                            // Tuning-4: feather mangrove <-> swamp across the warm boundary (patchy).
+                            float mangroveShare = clamp01((temp - 18f) / 4f);
+                            biome = mix(SWAMP, MANGROVE_SWAMP, mangroveShare, finePattern);
                         } else if (cool || cold) {
-                            biome = veryMoist ? OLD_GROWTH_SPRUCE_TAIGA : TAIGA;
+                            // Tuning-4: feather spruce taiga <-> taiga across the veryMoist edge.
+                            float spruceShare = Math.max(clamp01((treeMoisture - 1.05f) / 0.20f),
+                                    clamp01((precip - 1150f) / 200f));
+                            biome = mix(TAIGA, OLD_GROWTH_SPRUCE_TAIGA, spruceShare, edgePattern);
                         } else {
                             if (veryMoist) {
                                 // Tuning-3: feather the Pale<->Dark seam (see temperate path above).
