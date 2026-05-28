@@ -386,7 +386,13 @@ public final class BiomeClassifier {
                             biome = SAVANNA;
                         } else if (temperate) {
                             if (slopeMedium) biome = WINDSWEPT_FOREST;
-                            else if (veryMoist && stableTemp && !stablePrecip) biome = PALE_GARDEN;
+                            else if (veryMoist && stableTemp) {
+                                // Tuning-3: feather the Pale<->Dark seam instead of a hard pCV=60 cut.
+                                // pCV<=50 -> all DARK_FOREST, pCV>=70 -> all PALE_GARDEN, noise-dithered between
+                                // (centered on the old 60 threshold, using the same edge noise as adjacent seams).
+                                float paleShare = clamp01((pCV - 50f) / 20f);
+                                biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, edgePattern);
+                            }
                             else if (veryMoist && stablePrecip) biome = DARK_FOREST;
                             else if (moist && stableTemp && upland) biome = OLD_GROWTH_BIRCH_FOREST;
                             else if (moist && stableTemp) biome = FLOWER_FOREST;
@@ -407,7 +413,11 @@ public final class BiomeClassifier {
                         } else if (cool || cold) {
                             biome = veryMoist ? OLD_GROWTH_SPRUCE_TAIGA : TAIGA;
                         } else {
-                            biome = veryMoist ? (stablePrecip ? DARK_FOREST : PALE_GARDEN) : FOREST;
+                            if (veryMoist) {
+                                // Tuning-3: feather the Pale<->Dark seam (see temperate path above).
+                                float paleShare = clamp01((pCV - 50f) / 20f);
+                                biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, edgePattern);
+                            } else biome = FOREST;
                         }
                     }
                 }
