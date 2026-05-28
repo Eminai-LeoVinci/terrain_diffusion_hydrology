@@ -3,15 +3,36 @@ package com.github.xandergos.terraindiffusionmc.world;
 import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider.HeightmapData;
+import com.mojang.serialization.Codec;
 import com.mojang.serialization.MapCodec;
 import net.minecraft.util.KeyDispatchDataCodec;
 import net.minecraft.world.level.levelgen.DensityFunction;
 
 public class TerrainDiffusionDensityFunction implements DensityFunction {
     public static final MapCodec<TerrainDiffusionDensityFunction> CODEC =
-            MapCodec.unit(TerrainDiffusionDensityFunction::new);
+            Codec.BOOL.optionalFieldOf("gradient", false)
+                    .xmap(TerrainDiffusionDensityFunction::new, TerrainDiffusionDensityFunction::isGradient);
 
     public static final KeyDispatchDataCodec<TerrainDiffusionDensityFunction> CODEC_HOLDER = KeyDispatchDataCodec.of(CODEC);
+
+    private static final double GRADIENT_SCALE = 32.0;
+    private static final double SURFACE_BIAS = 0.20;
+    private static final double GRADIENT_MIN = -4.0;
+    private static final double GRADIENT_MAX = 4.0;
+
+    private final boolean gradient;
+
+    public TerrainDiffusionDensityFunction() {
+        this(false);
+    }
+
+    public TerrainDiffusionDensityFunction(boolean gradient) {
+        this.gradient = gradient;
+    }
+
+    private boolean isGradient() {
+        return gradient;
+    }
 
     @Override
     public double compute(DensityFunction.FunctionContext context) {
@@ -35,11 +56,23 @@ public class TerrainDiffusionDensityFunction implements DensityFunction {
             return 1.0;
         }
 
+        return computeColumnDensity(data, blockStartX, blockStartZ, x, y, z, gradient);
+    }
+
+    private static double computeColumnDensity(HeightmapData data, int blockStartX, int blockStartZ,
+                                               int x, int y, int z, boolean gradient) {
         int localX = Math.max(0, Math.min(data.width  - 1, x - blockStartX));
         int localZ = Math.max(0, Math.min(data.height - 1, z - blockStartZ));
 
         int targetHeight = HeightConverter.convertToMinecraftHeight(data.heightmap[localZ][localX]);
-        return y < targetHeight ? 1.0 : -1.0;
+        if (!gradient) {
+            return y < targetHeight ? 1.0 : -1.0;
+        }
+
+        double delta = targetHeight - y;
+        double density = delta / GRADIENT_SCALE;
+        density += delta > 0.0 ? SURFACE_BIAS : -SURFACE_BIAS;
+        return clamp(density, GRADIENT_MIN, GRADIENT_MAX);
     }
 
     private static final class FillContext {
@@ -76,14 +109,13 @@ public class TerrainDiffusionDensityFunction implements DensityFunction {
         DensityFunction.FunctionContext pos = applier.forIndex(0);
         int x = pos.blockX();
         int z = pos.blockZ();
-        int y = pos.blockY();
         ctx.init(x, z);
 
         for (int i = 0; i < densities.length; i++) {
             pos = applier.forIndex(i);
             x = pos.blockX();
             z = pos.blockZ();
-            y = pos.blockY();
+            int y = pos.blockY();
             ctx.update(x, z);
 
             HeightmapData data = ctx.data;
@@ -92,12 +124,7 @@ public class TerrainDiffusionDensityFunction implements DensityFunction {
                 continue;
             }
 
-            int localX = Math.max(0, Math.min(data.width  - 1, x - ctx.blockStartX));
-            int localZ = Math.max(0, Math.min(data.height - 1, z - ctx.blockStartZ));
-
-            int targetHeight = HeightConverter
-                .convertToMinecraftHeight(data.heightmap[localZ][localX]);
-            densities[i] = y < targetHeight ? 1.0 : -1.0;
+            densities[i] = computeColumnDensity(data, ctx.blockStartX, ctx.blockStartZ, x, y, z, gradient);
         }
     }
 
@@ -108,16 +135,22 @@ public class TerrainDiffusionDensityFunction implements DensityFunction {
 
     @Override
     public double minValue() {
-        return -1;
+        return gradient ? GRADIENT_MIN : -1;
     }
 
     @Override
     public double maxValue() {
-        return 1;
+        return gradient ? GRADIENT_MAX : 1;
     }
 
     @Override
     public KeyDispatchDataCodec<? extends DensityFunction> codec() {
         return CODEC_HOLDER;
+    }
+
+    private static double clamp(double value, double min, double max) {
+        if (value < min) return min;
+        if (value > max) return max;
+        return value;
     }
 }
