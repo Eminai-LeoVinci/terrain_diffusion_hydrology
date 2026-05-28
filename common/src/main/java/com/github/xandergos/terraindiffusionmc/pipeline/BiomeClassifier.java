@@ -223,7 +223,10 @@ public final class BiomeClassifier {
                 boolean veryMoist = treeMoisture >= 1.15f || precip > 1250f;
                 boolean saturated = treeMoisture >= 1.45f || precip > 1650f;
                 boolean seasonalPrecip = pCV > 80f;
-                boolean stablePrecip = pCV < 45f;
+                // Tuning-1: widened from 45 → 60 to broaden Cherry Grove / Bamboo Jungle /
+                // Old-Growth Birch Forest / Flower Forest / Dark Forest territory. The local
+                // override in diversifyOpenPlainBiome stays at 55 so plains diversity is unchanged.
+                boolean stablePrecip = pCV < 60f;
                 boolean highlySeasonalTemp = tSeason > 1800f;
                 boolean stableTemp = tSeason < 900f;
 
@@ -427,6 +430,24 @@ public final class BiomeClassifier {
                         pCV, tSeason, slope, hasSnow, edgePattern, finePattern, alpinePressure);
                 biome = softenWarmDryHillTransitions(biome, altM, temp, precip, treeMoisture, slope,
                         edgePattern, finePattern, pCV);
+
+                // Coastal beach pass (tuning-1). The classifier never emits BEACH / SNOWY_BEACH /
+                // STONY_SHORE on its own despite the PR title mentioning beach transitions; vanilla
+                // SurfaceRules only paint sand on biomes already declared coastal. This pass uses
+                // the 1-pixel elevPadded halo to detect ocean-adjacent land and downgrade the
+                // biome to the appropriate vanilla shore variant.
+                if (!isOcean && !isShoreOrInlandWaterBiome(biome)) {
+                    int PW = W + 2;
+                    int prr = r + 1, pcc = c + 1;
+                    boolean adjacentToOcean =
+                            elevPadded[(prr - 1) * PW + pcc] < 0f
+                                    || elevPadded[(prr + 1) * PW + pcc] < 0f
+                                    || elevPadded[prr * PW + (pcc - 1)] < 0f
+                                    || elevPadded[prr * PW + (pcc + 1)] < 0f;
+                    if (adjacentToOcean) {
+                        biome = chooseShoreBiome(biome, temp, slope, hasSnow);
+                    }
+                }
 
                 out[idx] = biome;
             }
@@ -703,10 +724,12 @@ public final class BiomeClassifier {
                                                  float snowNoiseValue, float rockNoiseValue,
                                                  boolean mixJaggedIntoRock) {
         // Frozen peaks become more common with altitude, without moving the snowy_slope branch.
-        float altitudeFactor = clamp01((altM - 1800f) / 2200f);
+        // Tuning-1: widen ramp and lower frozen share so stony_peaks remain visible on tall peaks.
+        // Was (altM - 1800f) / 2200f, 0.08 + 0.55*alt + 0.20*cold, cap 0.82.
+        float altitudeFactor = clamp01((altM - 2400f) / 3000f);
         float coldFactor = clamp01((4f - temp) / 12f);
-        float frozenShare = clamp01(0.08f + 0.55f * altitudeFactor + 0.20f * coldFactor);
-        frozenShare = Math.min(0.82f, frozenShare);
+        float frozenShare = clamp01(0.05f + 0.30f * altitudeFactor + 0.15f * coldFactor);
+        frozenShare = Math.min(0.55f, frozenShare);
 
         // SNOW_NOISE is already sampled for this pixel; reuse it so the blend is spatial, not random per tick.
         float pattern = clamp01(0.5f + snowNoiseValue / 10f);
@@ -747,6 +770,36 @@ public final class BiomeClassifier {
 
     private static short mix(short first, short second, float secondShare, float pattern) {
         return pattern < clamp01(secondShare) ? second : first;
+    }
+
+    private static boolean isShoreOrInlandWaterBiome(short biome) {
+        // Biomes that should never be re-classified by the coastal pass: existing shores,
+        // rivers (they merge with ocean naturally), and mushroom_fields (vanilla preserves
+        // mushroom coastline as part of its identity).
+        return biome == BEACH || biome == SNOWY_BEACH || biome == STONY_SHORE
+                || biome == RIVER || biome == FROZEN_RIVER
+                || biome == MUSHROOM_FIELDS;
+    }
+
+    private static short chooseShoreBiome(short biome, float temp, float slope, boolean hasSnow) {
+        // Rocky / windswept / peak biomes should meet the ocean as a stony shore so the
+        // transition reads as a cliff rather than a sand strip.
+        if (biome == STONY_PEAKS || biome == FROZEN_PEAKS || biome == JAGGED_PEAKS
+                || biome == SNOWY_SLOPES || biome == WINDSWEPT_HILLS
+                || biome == WINDSWEPT_GRAVELLY_HILLS || biome == WINDSWEPT_FOREST
+                || biome == WINDSWEPT_SAVANNA) {
+            return STONY_SHORE;
+        }
+        // Steep cool coasts also resolve to stony shore even when the upland biome was forest/etc.
+        if (slope > 0.40f && temp >= 2f) {
+            return STONY_SHORE;
+        }
+        // Cold or snowy coasts get the snowy beach variant.
+        if (hasSnow || temp < 2f) {
+            return SNOWY_BEACH;
+        }
+        // Default: sandy beach for temperate / warm coasts (incl. jungle, badlands, etc).
+        return BEACH;
     }
 
     private static float clamp01(float value) {
