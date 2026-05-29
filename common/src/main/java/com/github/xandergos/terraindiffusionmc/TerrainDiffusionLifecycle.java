@@ -8,7 +8,9 @@ import com.github.xandergos.terraindiffusionmc.pipeline.PipelineModels;
 import com.github.xandergos.terraindiffusionmc.world.TerrainDiffusionBiomeSource;
 import com.github.xandergos.terraindiffusionmc.world.TerrainDiffusionDensityFunction;
 import com.github.xandergos.terraindiffusionmc.world.WorldScaleManager;
+import com.github.xandergos.terraindiffusionmc.world.river.CachedCoarseRiverProvider;
 import com.github.xandergos.terraindiffusionmc.world.river.RiverCarvingDensityFunction;
+import com.github.xandergos.terraindiffusionmc.world.river.Rivers;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.context.CommandContext;
 import net.minecraft.commands.CommandSourceStack;
@@ -98,6 +100,9 @@ public final class TerrainDiffusionLifecycle {
         if (world.dimension() == Level.OVERWORLD) {
             WorldScaleManager.initializeForWorld(world);
             LocalTerrainProvider.init(world.getSeed());
+            // Install the coarse-map-backed river network for this world. Sampling stays lazy and is
+            // gated by the Rivers toggle upstream, so a rivers-off world pays nothing.
+            Rivers.setProvider(new CachedCoarseRiverProvider(world.getSeed(), WorldScaleManager.getCurrentScale()));
         }
     }
 

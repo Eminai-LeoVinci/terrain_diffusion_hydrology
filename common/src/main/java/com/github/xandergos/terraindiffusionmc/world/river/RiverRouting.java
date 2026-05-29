@@ -13,7 +13,7 @@ package com.github.xandergos.terraindiffusionmc.world.river;
  *   <li><b>Flow accumulation</b> — drainage area, by adding each cell's accumulated count to its
  *       downstream cell in order of descending elevation. Cells above a threshold are rivers.</li>
  * </ol>
- * {@link #sampleColumn} then locates the nearest downhill river edge to a world column and reports
+ * <p>{@link #sampleColumn} then locates the nearest downhill river edge to a world column and reports
  * channel membership, a water-surface elevation that <i>monotonically descends downstream</i>
  * (so the river always flows downhill and reaches the sea), and a flow-scaled channel width.</p>
  *

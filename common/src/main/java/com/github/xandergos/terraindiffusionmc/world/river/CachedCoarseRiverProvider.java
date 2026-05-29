@@ -1,0 +1,214 @@
+package com.github.xandergos.terraindiffusionmc.world.river;
+
+import com.github.xandergos.terraindiffusionmc.infinitetensor.FloatTensor;
+import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider;
+import com.github.xandergos.terraindiffusionmc.pipeline.WorldPipelineModelConfig;
+import com.github.xandergos.terraindiffusionmc.world.HeightConverter;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.FutureTask;
+
+/**
+ * {@link RiverProvider} backed by Terrain Diffusion's <i>coarse</i> elevation map.
+ *
+ * <p>Rivers must follow the real generated terrain and reach the real oceans ("faithful"), but
+ * sampling the full ML heightmap to route a continental network would be far too expensive. This
+ * provider instead reads the model's coarse map — the same ~100× cheaper path the spawn finder and
+ * the explorer use — to drive a {@link RiverRouting} network, and caches the built routing per
+ * large region so the cost is paid once per region rather than per column.</p>
+ *
+ * <h2>How a column is answered</h2>
+ * <ol>
+ *   <li>The column's coarse cell decides which <b>region</b> it belongs to. A region covers
+ *       {@link #REGION_CELLS}&times;{@link #REGION_CELLS} coarse cells and is fetched with a
+ *       {@link #HALO_CELLS}-cell halo so flow directions near the inner edge see their downhill
+ *       neighbour.</li>
+ *   <li>The region's {@link RiverRouting} is built lazily (Barnes depression-fill &rarr; D8 flow
+ *       &rarr; accumulation) from coarse elevation, then cached.</li>
+ *   <li>{@link RiverRouting#sampleColumn} gives channel membership, a monotonically-descending
+ *       water surface (metres), and a flow-scaled half-width. The water surface is converted to a
+ *       block Y with the <i>same</i> {@link HeightConverter} the terrain uses, and the bed is a
+ *       parabolic dip below it (deepest at the centreline, tapering to the banks).</li>
+ * </ol>
+ *
+ * <h2>Calibration</h2>
+ * <p>The coarse map is an approximation of the full heightmap, so the coarse-elevation&rarr;block-Y
+ * mapping is the main in-game tuning knob (see {@link #WATER_INSET_BLOCKS}). The network density and
+ * channel size knobs ({@link #RIVER_THRESHOLD}, {@link #BASE_HALF_WIDTH},
+ * {@link #WIDTH_PER_SQRT_FLOW}, {@link #MAX_CHANNEL_DEPTH_BLOCKS}) are deliberately collected here as
+ * constants; expect a build&rarr;test&rarr;tune loop, like the caves work.</p>
+ *
+ * <h2>Known v1 limitations</h2>
+ * <ul>
+ *   <li>Flow accumulation is per-region, so a through-flowing river's drainage area is undercounted
+ *       far from its source; a major river can fade at a region seam. Regions are large
+ *       ({@code REGION_CELLS} cells &asymp; tens of thousands of blocks) so seams are rare near
+ *       spawn. A global/overlapping accumulation pass is future work.</li>
+ *   <li>The water surface comes purely from the coarse map; where the coarse map over-predicts local
+ *       height the river can sit slightly above the finer terrain. Raising {@link #WATER_INSET_BLOCKS}
+ *       mitigates it; a fine-height clamp is future work.</li>
+ * </ul>
+ *
+ * <p>Thread-safe: {@link #sample} is called concurrently from chunk-generation workers. Region
+ * builds are deduplicated through a {@link FutureTask} per region (mirroring
+ * {@link LocalTerrainProvider}'s pattern) and the underlying coarse fetch is serialised on the
+ * inference thread.</p>
+ */
+public final class CachedCoarseRiverProvider implements RiverProvider {
+    private static final Logger LOG = LoggerFactory.getLogger(CachedCoarseRiverProvider.class);
+
+    // --- Region tiling (coarse-cell units) ---
+    /** Inner coarse cells per region edge. One cell = 32*latentCompression*scale blocks (~512 @ scale 2). */
+    private static final int REGION_CELLS = 48;
+    /** Extra cells fetched around the inner region so edge flow directions and accumulation have context. */
+    private static final int HALO_CELLS = 12;
+
+    // --- River-network tuning (calibration knobs; expect in-game iteration) ---
+    /** Drainage accumulation (in cells) an edge needs before it counts as a river. Lower = more rivers. */
+    private static final double RIVER_THRESHOLD = 50.0;
+    /** Smallest-stream half-width, in blocks. */
+    private static final double BASE_HALF_WIDTH = 3.0;
+    /** Blocks of half-width added per sqrt(accumulation) — big rivers get wider. */
+    private static final double WIDTH_PER_SQRT_FLOW = 0.8;
+    /** Deepest carve below the water surface, at the channel centreline (tapers to 0 at the banks). */
+    private static final int MAX_CHANNEL_DEPTH_BLOCKS = 4;
+    /** Water surface sits this many blocks below the coarse terrain elevation. Primary anti-flood knob. */
+    private static final int WATER_INSET_BLOCKS = 1;
+
+    /** Terrain Diffusion encodes sea level as elevation 0 in coarse metres. */
+    private static final double SEA_LEVEL_METERS = 0.0;
+
+    private final long seed;
+    private final int scale;
+    /** Blocks per coarse cell = 32 * latentCompression * scale. */
+    private final int cellSizeBlocks;
+
+    /** regionKey -> routing (built lazily, deduplicated via FutureTask). */
+    private final ConcurrentHashMap<Long, FutureTask<RiverRouting>> regions = new ConcurrentHashMap<>();
+
+    /**
+     * One-entry per-thread column cache. The carving density function queries the same (x, z) at
+     * every y in a column, so without this each column would re-run the routing query dozens of
+     * times. {@link RiverColumn} is immutable, so sharing the instance across the column is safe.
+     */
+    private static final class ColumnCacheEntry {
+        long key = Long.MIN_VALUE;
+        boolean valid;
+        RiverColumn value;
+    }
+    private final ThreadLocal<ColumnCacheEntry> columnCache = ThreadLocal.withInitial(ColumnCacheEntry::new);
+
+    public CachedCoarseRiverProvider(long seed, int scale) {
+        this.seed = seed;
+        this.scale = Math.max(1, scale);
+        int coarseToNative = 32 * WorldPipelineModelConfig.latentCompression();
+        this.cellSizeBlocks = coarseToNative * this.scale;
+    }
+
+    @Override
+    public RiverColumn sample(int blockX, int blockZ) {
+        long key = (((long) blockX) << 32) | (blockZ & 0xffffffffL);
+        ColumnCacheEntry cc = columnCache.get();
+        if (cc.valid && cc.key == key) {
+            return cc.value;
+        }
+        RiverColumn result = computeColumn(blockX, blockZ);
+        cc.key = key;
+        cc.value = result;
+        cc.valid = true;
+        return result;
+    }
+
+    private RiverColumn computeColumn(int blockX, int blockZ) {
+        int ci = Math.floorDiv(blockZ, cellSizeBlocks);
+        int cj = Math.floorDiv(blockX, cellSizeBlocks);
+        int regionRow = Math.floorDiv(ci + REGION_CELLS / 2, REGION_CELLS);
+        int regionCol = Math.floorDiv(cj + REGION_CELLS / 2, REGION_CELLS);
+
+        RiverRouting routing;
+        try {
+            routing = regionFor(regionRow, regionCol);
+        } catch (Exception e) {
+            return null; // already logged; treat as "no river here" so worldgen continues
+        }
+        if (routing == null) {
+            return null;
+        }
+
+        RiverRouting.Sample s = routing.sampleColumn(blockX, blockZ);
+        if (!s.inChannel) {
+            return null;
+        }
+
+        double clampedMeters = Math.max(-32768.0, Math.min(32767.0, s.waterSurfaceMeters));
+        int waterSurfaceY = HeightConverter.convertToMinecraftHeight((short) Math.round(clampedMeters), scale)
+                - WATER_INSET_BLOCKS;
+
+        // Parabolic cross-section: deepest at the centreline (frac 0), tapering to the banks (frac 1).
+        double frac = s.halfWidthBlocks > 1e-6 ? Math.min(1.0, s.distanceBlocks / s.halfWidthBlocks) : 1.0;
+        int depthBlocks = (int) Math.round(MAX_CHANNEL_DEPTH_BLOCKS * (1.0 - frac * frac));
+        int bedY = waterSurfaceY - Math.max(0, depthBlocks);
+
+        return new RiverColumn(waterSurfaceY, bedY);
+    }
+
+    private RiverRouting regionFor(int regionRow, int regionCol) throws Exception {
+        long key = (((long) regionRow) << 32) | (regionCol & 0xffffffffL);
+        FutureTask<RiverRouting> task = regions.get(key);
+        if (task == null) {
+            FutureTask<RiverRouting> created = new FutureTask<>(() -> buildRegion(regionRow, regionCol));
+            FutureTask<RiverRouting> existing = regions.putIfAbsent(key, created);
+            if (existing == null) {
+                task = created;
+                task.run(); // builds on this thread; getPipelineCoarse hops to the inference thread internally
+            } else {
+                task = existing;
+            }
+        }
+        try {
+            return task.get();
+        } catch (Exception e) {
+            regions.remove(key); // let a later column retry rather than caching the failure forever
+            LOG.warn("Rivers: failed to build routing region ({}, {}); no rivers there", regionRow, regionCol, e);
+            throw e;
+        }
+    }
+
+    private RiverRouting buildRegion(int regionRow, int regionCol) throws Exception {
+        int half = REGION_CELLS / 2;
+        int innerRow0 = regionRow * REGION_CELLS - half;
+        int innerCol0 = regionCol * REGION_CELLS - half;
+        int innerRow1 = innerRow0 + REGION_CELLS;
+        int innerCol1 = innerCol0 + REGION_CELLS;
+
+        // Fetch range = inner region padded by the halo (coarse-cell indices; row = ci = Z, col = cj = X).
+        int fr0 = innerRow0 - HALO_CELLS;
+        int fc0 = innerCol0 - HALO_CELLS;
+        int fr1 = innerRow1 + HALO_CELLS;
+        int fc1 = innerCol1 + HALO_CELLS;
+
+        int rows = fr1 - fr0;
+        int cols = fc1 - fc0;
+
+        FloatTensor slice = LocalTerrainProvider.getPipelineCoarse(fr0, fc0, fr1, fc1); // shape [7, rows, cols]
+        int hw = rows * cols;
+        float[] elevation = new float[hw];
+        for (int px = 0; px < hw; px++) {
+            float w = slice.data[6 * hw + px];                 // channel 6 = blend weight
+            float raw = (w > 1e-8f) ? slice.data[px] / w : 0f; // channel 0 = elevation, un-normalized
+            elevation[px] = (float) (Math.signum(raw) * raw * raw); // undo signed-sqrt -> metres
+        }
+
+        int originX = fc0 * cellSizeBlocks; // world block X of node [*, 0]
+        int originZ = fr0 * cellSizeBlocks; // world block Z of node [0, *]
+
+        return new RiverRouting(
+                elevation, rows, cols, cellSizeBlocks, originX, originZ,
+                SEA_LEVEL_METERS, seed,
+                RIVER_THRESHOLD, BASE_HALF_WIDTH, WIDTH_PER_SQRT_FLOW,
+                0.0,  // channelDepth: handled in block space here, not in routing metres
+                0.0); // waterBelowTerrain: water inset applied in block space (WATER_INSET_BLOCKS)
+    }
+}
