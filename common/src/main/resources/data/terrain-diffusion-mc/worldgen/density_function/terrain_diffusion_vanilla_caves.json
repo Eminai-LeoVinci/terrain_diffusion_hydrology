@@ -40,55 +40,59 @@
           "argument1": {
             "type": "minecraft:min",
             "argument1": {
-              "type": "minecraft:add",
+              "type": "minecraft:min",
               "argument1": {
-                "type": "minecraft:mul",
-                "argument1": 2.0,
+                "type": "minecraft:add",
+                "argument1": {
+                  "type": "minecraft:mul",
+                  "argument1": 1.0,
+                  "argument2": {
+                    "type": "minecraft:square",
+                    "argument": {
+                      "type": "minecraft:noise",
+                      "noise": "minecraft:cave_layer",
+                      "xz_scale": 1.0,
+                      "y_scale": 8.0
+                    }
+                  }
+                },
                 "argument2": {
-                  "type": "minecraft:square",
-                  "argument": {
-                    "type": "minecraft:noise",
-                    "noise": "minecraft:cave_layer",
-                    "xz_scale": 1.0,
-                    "y_scale": 8.0
+                  "type": "minecraft:add",
+                  "argument1": {
+                    "type": "minecraft:clamp",
+                    "input": {
+                      "type": "minecraft:add",
+                      "argument1": 0.0,
+                      "argument2": {
+                        "type": "minecraft:noise",
+                        "noise": "minecraft:cave_cheese",
+                        "xz_scale": 1.0,
+                        "y_scale": 0.6666666666666666
+                      }
+                    },
+                    "min": -1.0,
+                    "max": 1.0
+                  },
+                  "argument2": {
+                    "type": "minecraft:clamp",
+                    "input": {
+                      "type": "minecraft:add",
+                      "argument1": 1.5,
+                      "argument2": {
+                        "type": "minecraft:mul",
+                        "argument1": -0.64,
+                        "argument2": {
+                          "type": "terrain-diffusion-mc:terrain_diffusion",
+                          "gradient": true
+                        }
+                      }
+                    },
+                    "min": 0.0,
+                    "max": 0.5
                   }
                 }
               },
-              "argument2": {
-                "type": "minecraft:add",
-                "argument1": {
-                  "type": "minecraft:clamp",
-                  "input": {
-                    "type": "minecraft:add",
-                    "argument1": 0.15,
-                    "argument2": {
-                      "type": "minecraft:noise",
-                      "noise": "minecraft:cave_cheese",
-                      "xz_scale": 1.0,
-                      "y_scale": 0.6666666666666666
-                    }
-                  },
-                  "min": -1.0,
-                  "max": 1.0
-                },
-                "argument2": {
-                  "type": "minecraft:clamp",
-                  "input": {
-                    "type": "minecraft:add",
-                    "argument1": 1.5,
-                    "argument2": {
-                      "type": "minecraft:mul",
-                      "argument1": -0.64,
-                      "argument2": {
-                        "type": "terrain-diffusion-mc:terrain_diffusion",
-                        "gradient": true
-                      }
-                    }
-                  },
-                  "min": 0.0,
-                  "max": 0.5
-                }
-              }
+              "argument2": "minecraft:overworld/caves/entrances"
             },
             "argument2": {
               "type": "minecraft:add",
