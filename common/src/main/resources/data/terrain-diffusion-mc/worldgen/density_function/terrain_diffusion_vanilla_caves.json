@@ -2,8 +2,8 @@
   "type": "minecraft:range_choice",
   "input": {
     "type": "minecraft:y_clamped_gradient",
-    "from_y": -64,
-    "to_y": -59,
+    "from_y": -59,
+    "to_y": -54,
     "from_value": 0.0,
     "to_value": 1.0
   },
@@ -28,7 +28,7 @@
         "gradient": true
       },
       "min_inclusive": -1000000.0,
-      "max_exclusive": 0.95,
+      "max_exclusive": 0.5,
       "when_in_range": {
         "type": "terrain-diffusion-mc:terrain_diffusion",
         "gradient": true

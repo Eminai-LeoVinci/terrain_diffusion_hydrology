@@ -84,7 +84,15 @@ public final class TerrainDiffusionCaveRules {
             }
         }
 
-        return BiomePalette.DRIPSTONE_CAVES;
+        // Dripstone is no longer the universal cave-interior default. Keep it for dry, frozen,
+        // stony and peak surfaces — a regional cave there would either look wrong or leak unwanted
+        // surface ambiance (e.g. snowy_plains / frozen_peaks) into the interior. Everywhere else,
+        // let the regional surface biome show through as an ordinary stone/deepslate cave, so
+        // underground variety matches vanilla instead of being wall-to-wall dripstone.
+        if (isDrySurface(surfaceBiome) || isFrozenSurface(surfaceBiome) || isStonySurface(surfaceBiome)) {
+            return BiomePalette.DRIPSTONE_CAVES;
+        }
+        return surfaceBiome;
     }
 
     private static boolean isLushSurface(short biome) {
