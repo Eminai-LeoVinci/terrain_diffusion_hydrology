@@ -465,7 +465,12 @@ public final class BiomeClassifier {
                             biome = FOREST;
                         }
                     } else { // rainforest
-                        if (hot || (warm && temp >= 18f && tStd < 5f)) {
+                        // Tuning-11: the bamboo/jungle <-> pale/dark seam here is a temperature CLASS flip
+                        // (temperate <20C -> warm/hot >=20C), not a mix - so it drew a hard ~straight line.
+                        // Warp the threshold with edgeNoise (smooth 1/96 wave, same curve as the pale<->dark
+                        // seam; no fine noise so it stays a clean line, not spots) -> the boundary weaves +-2.5C.
+                        float jungleTemp = temp + 2.5f * edgeNoise[idx];
+                        if (jungleTemp >= 26f || (jungleTemp >= 20f && tStd < 5f)) {
                             // Tuning-4: feather bamboo <-> jungle (patchy) instead of a hard saturated/pCV cut.
                             float bambooShare = Math.max(clamp01((treeMoisture - 1.30f) / 0.30f),
                                     clamp01((precip - 1500f) / 300f)) * clamp01((70f - pCV) / 20f);
