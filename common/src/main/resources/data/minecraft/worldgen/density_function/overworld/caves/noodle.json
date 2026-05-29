@@ -16,7 +16,7 @@
       "when_out_of_range": -1.0
     }
   },
-  "max_exclusive": 0.0,
+  "max_exclusive": -0.08,
   "min_inclusive": -1000000.0,
   "when_in_range": 64.0,
   "when_out_of_range": {
@@ -30,7 +30,7 @@
         "min_inclusive": -60.0,
         "when_in_range": {
           "type": "minecraft:add",
-          "argument1": -0.30,
+          "argument1": -0.36,
           "argument2": {
             "type": "minecraft:mul",
             "argument1": -0.10,
