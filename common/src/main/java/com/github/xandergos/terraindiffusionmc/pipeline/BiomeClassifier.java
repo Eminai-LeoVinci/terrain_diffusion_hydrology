@@ -433,9 +433,12 @@ public final class BiomeClassifier {
                             if (slopeMedium) biome = WINDSWEPT_FOREST;
                             else if (veryMoist && stableTemp) {
                                 // Tuning-3/5/6: feather the Pale<->Dark seam instead of a hard pCV=60 cut.
-                                // finePattern gives a granular (not smooth) edge; tuning-6 narrowed the band to
-                                // pCV 52..68 (from 45..75) so the pale interior stays solid - the wide band measled.
-                                float paleShare = clamp01((pCV - 52f) / 16f);
+                                // Tuning-8: domain-warp the share (+0.50*edgeNoise, 1/96 3-octave) so the macro
+                                // boundary weaves into terrain-like fingers instead of tracing a smooth pCV
+                                // iso-contour. finePattern alone only fuzzed edge pixels, leaving a smooth line on
+                                // flat terrain (jagged only where the pCV contour itself was rugged). Same
+                                // warp/amplitude as the savanna<->forest seam. Band pCV 52..68; mix clamps.
+                                float paleShare = (pCV - 52f) / 16f + 0.50f * edgeNoise[idx];
                                 biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, finePattern);
                             }
                             else if (veryMoist && stablePrecip) biome = DARK_FOREST;
@@ -479,8 +482,9 @@ public final class BiomeClassifier {
                             biome = mix(TAIGA, OLD_GROWTH_SPRUCE_TAIGA, spruceShare, edgePattern);
                         } else {
                             if (veryMoist) {
-                                // Tuning-3/5/6: feather the Pale<->Dark seam (see temperate path above); finePattern, band pCV 52..68.
-                                float paleShare = clamp01((pCV - 52f) / 16f);
+                                // Tuning-3/5/6/8: feather + domain-warp the Pale<->Dark seam (see temperate path above);
+                                // finePattern edge texture, +0.50*edgeNoise macro warp, band pCV 52..68 (mix clamps).
+                                float paleShare = (pCV - 52f) / 16f + 0.50f * edgeNoise[idx];
                                 biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, finePattern);
                             } else biome = FOREST;
                         }
