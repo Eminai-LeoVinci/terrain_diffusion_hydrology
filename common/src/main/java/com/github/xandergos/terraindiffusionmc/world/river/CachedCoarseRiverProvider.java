@@ -1,5 +1,6 @@
 package com.github.xandergos.terraindiffusionmc.world.river;
 
+import com.github.xandergos.terraindiffusionmc.biome.BiomePalette;
 import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
 import com.github.xandergos.terraindiffusionmc.infinitetensor.FloatTensor;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider;
@@ -167,15 +168,13 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 - WATER_INSET_BLOCKS;
         int seaLevelY = HeightConverter.convertToMinecraftHeight((short) 0, scale);
 
-        // Stop at the real ocean. Probe the FINE generated terrain (the same heightmap the fluid
-        // picker reads): if this column is already at or below sea level it IS the ocean, so emit
-        // nothing and let the vanilla ocean fill take over. The channel then ends exactly at the
-        // waterline -- no dry "wall" stranded inland (the round-7 coarse-contour stop did that),
-        // no sub-sea trench across the ocean floor ("no Moses"), and no drained band where the
-        // fluid picker would punch dry air beneath the sea. Inland this never triggers (terrain is
-        // above sea level), so rivers flow freely until they actually reach the coast.
-        int fineSurfaceY = sampleFineSurfaceY(blockX, blockZ);
-        if (fineSurfaceY != UNKNOWN_SURFACE_Y && fineSurfaceY <= seaLevelY) {
+        // Stop only at the ACTUAL ocean. A flat coast often drops to sea level a fair way before the
+        // real sea begins, so gating on "fine terrain <= sea level" stranded the channel on a dry
+        // sand flat short of the water. Instead gate on the ocean BIOME (the same data the fluid
+        // picker reads): keep producing river water (floored at sea level, below) right across the
+        // coastal flat until we reach a real ocean column, where the vanilla ocean fill takes over.
+        // The channel thus runs flush into the sea -- no dry gap, no inland wall, no sub-sea trench.
+        if (isOceanColumn(blockX, blockZ)) {
             return null;
         }
 
@@ -220,19 +219,15 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         return new RiverColumn(waterSurfaceY, bedY);
     }
 
-    /** Sentinel returned by {@link #sampleFineSurfaceY} when fine terrain data is not ready for a column. */
-    private static final int UNKNOWN_SURFACE_Y = Integer.MIN_VALUE;
-
     /**
-     * Surface block-Y of the <i>fine</i> generated terrain at a column — the very heightmap the
-     * fluid picker reads. Used only to detect when a river has reached the real ocean (fine surface
-     * at or below sea level) so the channel can hand off to the vanilla ocean fill exactly at the
-     * waterline. Heightmap tiles are cached by {@link LocalTerrainProvider} (and the fluid picker
-     * already fetches them for every column), so for terrain the world is generating this is a cheap
-     * array lookup. Returns {@link #UNKNOWN_SURFACE_Y} if the data is not ready — the caller then does
-     * not gate, so worldgen never blocks on the probe.
+     * Whether a column is real ocean (sea), read from the SAME biome data the fluid picker uses.
+     * The river stops emitting here so it hands off to the vanilla ocean fill exactly at the sea
+     * instead of drying up on the coastal flat short of the water. Biome/heightmap tiles are cached
+     * by {@link LocalTerrainProvider} (the fluid picker already fetches them for every column), so
+     * for terrain the world is generating this is a cheap lookup. Returns {@code false} if the data
+     * is not ready — the river then keeps flowing rather than blocking worldgen on the probe.
      */
-    private int sampleFineSurfaceY(int blockX, int blockZ) {
+    private boolean isOceanColumn(int blockX, int blockZ) {
         try {
             int tileSize = TerrainDiffusionConfig.tileSize();
             int tileShift = Integer.numberOfTrailingZeros(tileSize);
@@ -242,15 +237,31 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             int blockEndZ = blockStartZ + tileSize;
             LocalTerrainProvider.HeightmapData data = LocalTerrainProvider.getInstance()
                     .fetchHeightmap(blockStartZ, blockStartX, blockEndZ, blockEndX);
-            if (data == null || data.heightmap == null) {
-                return UNKNOWN_SURFACE_Y;
+            if (data == null || data.biomeIds == null) {
+                return false;
             }
             int lx = Math.max(0, Math.min(data.width - 1, blockX - blockStartX));
             int lz = Math.max(0, Math.min(data.height - 1, blockZ - blockStartZ));
-            return HeightConverter.convertToMinecraftHeight(data.heightmap[lz][lx]);
+            return isOceanBiome(data.biomeIds[lz][lx]);
         } catch (Exception e) {
-            return UNKNOWN_SURFACE_Y; // never block worldgen on a probe failure
+            return false; // never block worldgen on a probe failure
         }
+    }
+
+    /** The ocean (sea) biomes. Rivers/coasts are deliberately excluded so the channel runs to the real sea. */
+    private static boolean isOceanBiome(short biomeId) {
+        return switch (biomeId) {
+            case BiomePalette.WARM_OCEAN,
+                 BiomePalette.LUKEWARM_OCEAN,
+                 BiomePalette.DEEP_LUKEWARM_OCEAN,
+                 BiomePalette.OCEAN,
+                 BiomePalette.DEEP_OCEAN,
+                 BiomePalette.COLD_OCEAN,
+                 BiomePalette.DEEP_COLD_OCEAN,
+                 BiomePalette.FROZEN_OCEAN,
+                 BiomePalette.DEEP_FROZEN_OCEAN -> true;
+            default -> false;
+        };
     }
 
     /**

@@ -50,10 +50,16 @@ public final class TerrainDiffusionFluidPicker implements Aquifer.FluidPicker {
         if (WorldScaleManager.isRiversEnabled()) {
             RiverProvider.RiverColumn river = Rivers.provider().sample(x, z);
             if (river != null) {
-                if (y <= river.waterSurfaceY && y >= river.bedY - RIVER_SEAFLOOR_SEEP_DEPTH) {
+                if (y > river.waterSurfaceY) {
+                    return DRY; // above the river's water surface: dry bank / open air
+                }
+                if (y >= river.bedY - RIVER_SEAFLOOR_SEEP_DEPTH) {
                     return new Aquifer.FluidStatus(river.waterSurfaceY, Blocks.WATER.defaultBlockState());
                 }
-                return DRY;
+                // Below the channel bed: do NOT force the column dry. Fall through to the normal
+                // ocean/coastal logic so a river meeting the sea continues as ocean water beneath the
+                // mouth instead of a dry trench. Inland (terrain above sea level, no nearby ocean) the
+                // fall-through still resolves to DRY, so deep caves under rivers stay dry as before.
             }
         }
 
