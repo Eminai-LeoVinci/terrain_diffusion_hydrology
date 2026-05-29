@@ -378,9 +378,14 @@ public final class BiomeClassifier {
                                         ? mix(SAVANNA, FOREST, forestShare, edgePattern) : SAVANNA;
                                 biome = mix(warmAlt, MANGROVE_SWAMP, mangroveShare, finePattern);
                             }
-                            // Tuning-6: narrower dither band (50% point unchanged at effTreeMoisture~0.625) so forest
-                            // fingers the savanna edge instead of measling across it.
-                            else if (treesForest && !slopeMedium) biome = mix(SAVANNA, FOREST, clamp01((effTreeMoisture - 0.525f) / 0.20f), finePattern);
+                            // Tuning-6/7: narrow dither band (no measles) + domain warp. Adding edge noise
+                            // (1/96, 3-octave) into the share weaves the savanna<->forest macro boundary into
+                            // terrain-like fingers/peninsulas instead of a smooth climate contour; finePattern
+                            // still textures the fine edge. 0.50f is the "how jagged" amplitude knob. (Image-5 pair.)
+                            else if (treesForest && !slopeMedium) {
+                                float fsShare = (effTreeMoisture - 0.525f) / 0.20f + 0.50f * edgeNoise[idx];
+                                biome = mix(SAVANNA, FOREST, fsShare, finePattern);
+                            }
                             else biome = SAVANNA;
                         } else if (temperate) {
                             if (slopeMedium) biome = WINDSWEPT_FOREST;
