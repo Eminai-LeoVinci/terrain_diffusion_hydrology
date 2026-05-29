@@ -76,6 +76,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final int MAX_CHANNEL_DEPTH_BLOCKS = 4;
     /** Water surface sits this many blocks below the coarse terrain elevation. Primary anti-flood knob. */
     private static final int WATER_INSET_BLOCKS = 1;
+    /**
+     * Mouth drawdown. Near the coast the water surface is capped to at most this many blocks above
+     * sea level per block of flow-distance from the sea, so a river ramps down to sea level at its
+     * mouth instead of perching above the ocean or striding across a gulf (the coarse map
+     * over-predicts height across fine-scale water). Lower = longer, gentler ramp starting further
+     * inland (pulls more of a coastal crossing down to the sea); higher = shorter, steeper ramp.
+     */
+    private static final double OCEAN_RAMP_RISE_PER_BLOCK = 0.02;
 
     /** Terrain Diffusion encodes sea level as elevation 0 in coarse metres. */
     private static final double SEA_LEVEL_METERS = 0.0;
@@ -145,6 +153,18 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         double clampedMeters = Math.max(-32768.0, Math.min(32767.0, s.waterSurfaceMeters));
         int waterSurfaceY = HeightConverter.convertToMinecraftHeight((short) Math.round(clampedMeters), scale)
                 - WATER_INSET_BLOCKS;
+
+        // Mouth drawdown: near the sea, cap the surface to a gentle ramp up from sea level so the
+        // river meets the ocean flush instead of perching above it (coarse height over-predicts
+        // across fine-scale gulfs/coastlines). Far inland the cap exceeds the terrain and does
+        // nothing; oceanDistanceBlocks < 0 means no sea was found downstream in-region -> no cap.
+        if (s.oceanDistanceBlocks >= 0.0) {
+            int seaLevelY = HeightConverter.convertToMinecraftHeight((short) 0, scale);
+            int rampCapY = seaLevelY + (int) Math.round(s.oceanDistanceBlocks * OCEAN_RAMP_RISE_PER_BLOCK);
+            if (rampCapY < waterSurfaceY) {
+                waterSurfaceY = rampCapY;
+            }
+        }
 
         // Parabolic cross-section: deepest at the centreline (frac 0), tapering to the banks (frac 1).
         double frac = s.halfWidthBlocks > 1e-6 ? Math.min(1.0, s.distanceBlocks / s.halfWidthBlocks) : 1.0;

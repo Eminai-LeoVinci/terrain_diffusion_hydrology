@@ -35,23 +35,30 @@ public final class RiverRouting {
         public final double halfWidthBlocks;
         /** Drainage accumulation of the nearest river edge (rough flow strength). */
         public final double flowStrength;
+        /** Flow-distance to the sea in blocks (drives the mouth drawdown); negative if unknown. */
+        public final double oceanDistanceBlocks;
 
         Sample(boolean inChannel, double waterSurfaceMeters, double bedMeters,
-               double distanceBlocks, double halfWidthBlocks, double flowStrength) {
+               double distanceBlocks, double halfWidthBlocks, double flowStrength,
+               double oceanDistanceBlocks) {
             this.inChannel = inChannel;
             this.waterSurfaceMeters = waterSurfaceMeters;
             this.bedMeters = bedMeters;
             this.distanceBlocks = distanceBlocks;
             this.halfWidthBlocks = halfWidthBlocks;
             this.flowStrength = flowStrength;
+            this.oceanDistanceBlocks = oceanDistanceBlocks;
         }
 
-        static final Sample NONE = new Sample(false, 0, 0, Double.MAX_VALUE, 0, 0);
+        static final Sample NONE = new Sample(false, 0, 0, Double.MAX_VALUE, 0, 0, -1);
     }
 
     // 8-neighbour offsets (E, NE, N, NW, W, SW, S, SE).
     private static final int[] DX = { 1, 1, 0, -1, -1, -1, 0, 1 };
     private static final int[] DZ = { 0, -1, -1, -1, 0, 1, 1, 1 };
+
+    /** {@link #distToOcean} sentinel: this cell's downstream path does not reach the sea in-region. */
+    private static final float OCEAN_DIST_UNKNOWN = -1f;
 
     private final int rows;
     private final int cols;
@@ -63,6 +70,7 @@ public final class RiverRouting {
     private final float[] elevation;   // metres, row-major [r*cols + c]
     private final int[] down;          // downstream cell index, or -1 (sink/ocean)
     private final float[] accum;       // drainage accumulation (cells)
+    private final float[] distToOcean; // flow-distance to the sea in blocks, or OCEAN_DIST_UNKNOWN
 
     // Tuning.
     private final double seaLevelMeters;
@@ -105,9 +113,11 @@ public final class RiverRouting {
 
         this.down = new int[rows * cols];
         this.accum = new float[rows * cols];
+        this.distToOcean = new float[rows * cols];
         fillDepressions();
         computeFlowDirections();
         computeAccumulation();
+        computeOceanDistance();
     }
 
     /**
@@ -207,6 +217,41 @@ public final class RiverRouting {
         }
     }
 
+    /**
+     * Flow-distance (in blocks) from each cell down to the sea, following the D8 network. Sea cells
+     * are 0; a land cell is its downstream cell's distance plus the step length. Cells whose entire
+     * downstream path leaves the region without reaching the sea stay {@link #OCEAN_DIST_UNKNOWN}
+     * (no mouth drawdown there). Processed in ascending elevation so each cell's strictly-lower
+     * downstream neighbour is finished first.
+     */
+    private void computeOceanDistance() {
+        java.util.Arrays.fill(distToOcean, OCEAN_DIST_UNKNOWN);
+        Integer[] order = new Integer[rows * cols];
+        for (int i = 0; i < order.length; i++) {
+            order[i] = i;
+        }
+        java.util.Arrays.sort(order, (a, b) -> Double.compare(elevation[a], elevation[b]));
+        for (int k = 0; k < order.length; k++) {
+            int i = order[k];
+            if (elevation[i] <= seaLevelMeters) {
+                distToOcean[i] = 0f; // the sea: mouth datum
+                continue;
+            }
+            int d = down[i];
+            if (d < 0) {
+                continue; // drains off the grid edge above sea level: distance unknown
+            }
+            float dd = distToOcean[d];
+            if (dd < 0f) {
+                continue; // downstream never reaches the sea within this region
+            }
+            int ri = i / cols, rc = i % cols;
+            int dr = d / cols, dc = d % cols;
+            double stepLen = (ri != dr && rc != dc) ? 1.4142135623730951 : 1.0;
+            distToOcean[i] = (float) (dd + stepLen * cellSize);
+        }
+    }
+
     private double nodeWorldX(int r, int c) {
         return originX + c * (double) cellSize + jitter(r, c, 0x9E37) * cellSize * 0.34;
     }
@@ -275,7 +320,10 @@ public final class RiverRouting {
                     double topo = lerp(elevation[i], elevation[d], t);
                     double water = topo - waterBelowTerrain;
                     double bed = water - channelDepth;
-                    best = new Sample(dist <= halfWidth, water, bed, dist, halfWidth, flow);
+                    double di = distToOcean[i];
+                    double dd = distToOcean[d];
+                    double oceanDist = (di < 0f || dd < 0f) ? -1.0 : lerp(di, dd, t);
+                    best = new Sample(dist <= halfWidth, water, bed, dist, halfWidth, flow, oceanDist);
                 }
             }
         }
