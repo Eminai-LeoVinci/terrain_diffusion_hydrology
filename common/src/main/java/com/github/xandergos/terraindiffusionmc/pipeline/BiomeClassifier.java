@@ -378,7 +378,9 @@ public final class BiomeClassifier {
                                         ? mix(SAVANNA, FOREST, forestShare, edgePattern) : SAVANNA;
                                 biome = mix(warmAlt, MANGROVE_SWAMP, mangroveShare, finePattern);
                             }
-                            else if (treesForest && !slopeMedium) biome = mix(SAVANNA, FOREST, forestShare, finePattern);
+                            // Tuning-6: narrower dither band (50% point unchanged at effTreeMoisture~0.625) so forest
+                            // fingers the savanna edge instead of measling across it.
+                            else if (treesForest && !slopeMedium) biome = mix(SAVANNA, FOREST, clamp01((effTreeMoisture - 0.525f) / 0.20f), finePattern);
                             else biome = SAVANNA;
                         } else if (temperate) {
                             if (slopeMedium) biome = WINDSWEPT_FOREST;
@@ -425,10 +427,10 @@ public final class BiomeClassifier {
                         } else if (temperate) {
                             if (slopeMedium) biome = WINDSWEPT_FOREST;
                             else if (veryMoist && stableTemp) {
-                                // Tuning-3/5: feather the Pale<->Dark seam instead of a hard pCV=60 cut.
-                                // Tuning-5: widened band (pCV 45..75) + finePattern for a granular (not smooth) edge,
-                                // centered on the old pCV=60 threshold so the border location is unchanged.
-                                float paleShare = clamp01((pCV - 45f) / 30f);
+                                // Tuning-3/5/6: feather the Pale<->Dark seam instead of a hard pCV=60 cut.
+                                // finePattern gives a granular (not smooth) edge; tuning-6 narrowed the band to
+                                // pCV 52..68 (from 45..75) so the pale interior stays solid - the wide band measled.
+                                float paleShare = clamp01((pCV - 52f) / 16f);
                                 biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, finePattern);
                             }
                             else if (veryMoist && stablePrecip) biome = DARK_FOREST;
@@ -472,8 +474,8 @@ public final class BiomeClassifier {
                             biome = mix(TAIGA, OLD_GROWTH_SPRUCE_TAIGA, spruceShare, edgePattern);
                         } else {
                             if (veryMoist) {
-                                // Tuning-3/5: feather the Pale<->Dark seam (see temperate path above); finePattern + wide band.
-                                float paleShare = clamp01((pCV - 45f) / 30f);
+                                // Tuning-3/5/6: feather the Pale<->Dark seam (see temperate path above); finePattern, band pCV 52..68.
+                                float paleShare = clamp01((pCV - 52f) / 16f);
                                 biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, finePattern);
                             } else biome = FOREST;
                         }
