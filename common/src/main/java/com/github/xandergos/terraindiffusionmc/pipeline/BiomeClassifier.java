@@ -432,15 +432,13 @@ public final class BiomeClassifier {
                         } else if (temperate) {
                             if (slopeMedium) biome = WINDSWEPT_FOREST;
                             else if (veryMoist && stableTemp) {
-                                // Tuning-3/5/6: feather the Pale<->Dark seam instead of a hard pCV=60 cut.
-                                // Tuning-8/9: domain-warp the share with edgeNoise so the boundary weaves into
-                                // fingers. pCV (precip variability) is the ONE climate field we read raw (no
-                                // precipNoiseFact), so it is the flattest field in the system - the 0.50 warp
-                                // (tuning-8) was too weak to steepen the share, so finePattern smeared pale/dark
-                                // across a wide zone = measles. Tuning-9 cranks the warp to 2.5 (this seam only)
-                                // to shrink the dithered zone to ~savanna width: solid lobes, crisp jagged edges.
-                                float paleShare = (pCV - 52f) / 16f + 2.5f * edgeNoise[idx];
-                                biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, finePattern);
+                                // Tuning-3..9 chased a noisy/jagged pale<->dark edge, but pCV (the field that
+                                // separates them) is the one climate channel read raw - too flat to dither without
+                                // either a smooth-on-flat line (weak warp) or cow-spots (finePattern / strong warp).
+                                // Tuning-10: per user pref, revert to a clean curvy line - smooth edgePattern (coarse
+                                // 1/96), no fine noise, no warp. Band pCV 52..68; mix clamps.
+                                float paleShare = clamp01((pCV - 52f) / 16f);
+                                biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, edgePattern);
                             }
                             else if (veryMoist && stablePrecip) biome = DARK_FOREST;
                             else if (moist && stableTemp) {
@@ -483,11 +481,10 @@ public final class BiomeClassifier {
                             biome = mix(TAIGA, OLD_GROWTH_SPRUCE_TAIGA, spruceShare, edgePattern);
                         } else {
                             if (veryMoist) {
-                                // Tuning-3/5/6/8/9: feather + domain-warp the Pale<->Dark seam (see temperate path above);
-                                // finePattern edge texture, +2.5*edgeNoise macro warp (cranked from 0.50 to beat the
-                                // flat raw-pCV field and shrink the dither zone), band pCV 52..68 (mix clamps).
-                                float paleShare = (pCV - 52f) / 16f + 2.5f * edgeNoise[idx];
-                                biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, finePattern);
+                                // Tuning-3..10: pale<->dark reverted to a clean curvy line (see temperate path);
+                                // smooth edgePattern, no fine noise, no warp - pCV too flat to dither cleanly.
+                                float paleShare = clamp01((pCV - 52f) / 16f);
+                                biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, edgePattern);
                             } else biome = FOREST;
                         }
                     }
