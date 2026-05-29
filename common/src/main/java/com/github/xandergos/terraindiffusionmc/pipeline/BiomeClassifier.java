@@ -275,7 +275,7 @@ public final class BiomeClassifier {
                             float groveShare = clamp01((treeMoisture - 0.35f) / 0.65f)
                                     * clamp01((8f - temp) / 14f)
                                     * clamp01((altM - 1400f) / 1100f);
-                            biome = mix(SNOWY_TAIGA, GROVE, groveShare, edgePattern);
+                            biome = mix(SNOWY_TAIGA, GROVE, groveShare, finePattern);
                         } else {
                             biome = SNOWY_TAIGA;
                         }
@@ -378,7 +378,7 @@ public final class BiomeClassifier {
                                         ? mix(SAVANNA, FOREST, forestShare, edgePattern) : SAVANNA;
                                 biome = mix(warmAlt, MANGROVE_SWAMP, mangroveShare, finePattern);
                             }
-                            else if (treesForest && !slopeMedium) biome = mix(SAVANNA, FOREST, forestShare, edgePattern);
+                            else if (treesForest && !slopeMedium) biome = mix(SAVANNA, FOREST, forestShare, finePattern);
                             else biome = SAVANNA;
                         } else if (temperate) {
                             if (slopeMedium) biome = WINDSWEPT_FOREST;
@@ -425,11 +425,11 @@ public final class BiomeClassifier {
                         } else if (temperate) {
                             if (slopeMedium) biome = WINDSWEPT_FOREST;
                             else if (veryMoist && stableTemp) {
-                                // Tuning-3: feather the Pale<->Dark seam instead of a hard pCV=60 cut.
-                                // pCV<=50 -> all DARK_FOREST, pCV>=70 -> all PALE_GARDEN, noise-dithered between
-                                // (centered on the old 60 threshold, using the same edge noise as adjacent seams).
-                                float paleShare = clamp01((pCV - 50f) / 20f);
-                                biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, edgePattern);
+                                // Tuning-3/5: feather the Pale<->Dark seam instead of a hard pCV=60 cut.
+                                // Tuning-5: widened band (pCV 45..75) + finePattern for a granular (not smooth) edge,
+                                // centered on the old pCV=60 threshold so the border location is unchanged.
+                                float paleShare = clamp01((pCV - 45f) / 30f);
+                                biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, finePattern);
                             }
                             else if (veryMoist && stablePrecip) biome = DARK_FOREST;
                             else if (moist && stableTemp) {
@@ -472,9 +472,9 @@ public final class BiomeClassifier {
                             biome = mix(TAIGA, OLD_GROWTH_SPRUCE_TAIGA, spruceShare, edgePattern);
                         } else {
                             if (veryMoist) {
-                                // Tuning-3: feather the Pale<->Dark seam (see temperate path above).
-                                float paleShare = clamp01((pCV - 50f) / 20f);
-                                biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, edgePattern);
+                                // Tuning-3/5: feather the Pale<->Dark seam (see temperate path above); finePattern + wide band.
+                                float paleShare = clamp01((pCV - 45f) / 30f);
+                                biome = mix(DARK_FOREST, PALE_GARDEN, paleShare, finePattern);
                             } else biome = FOREST;
                         }
                     }
