@@ -1,5 +1,6 @@
 package com.github.xandergos.terraindiffusionmc.world.river;
 
+import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
 import com.github.xandergos.terraindiffusionmc.infinitetensor.FloatTensor;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider;
 import com.github.xandergos.terraindiffusionmc.pipeline.WorldPipelineModelConfig;
@@ -67,7 +68,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
 
     // --- River-network tuning (calibration knobs; expect in-game iteration) ---
     /** Drainage accumulation (in cells) an edge needs before it counts as a river. Lower = more rivers. */
-    private static final double RIVER_THRESHOLD = 50.0;
+    private static final double RIVER_THRESHOLD = 40.0;
     /** Smallest-stream half-width, in blocks. */
     private static final double BASE_HALF_WIDTH = 3.0;
     /** Blocks of half-width added per sqrt(accumulation) — big rivers get wider. */
@@ -75,9 +76,9 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     /** Deepest carve below the water surface, at the channel centreline (tapers to 0 at the banks). */
     private static final int MAX_CHANNEL_DEPTH_BLOCKS = 4;
     /** Blocks the carved dry bank extends beyond the water channel's half-width before terrain resumes. */
-    private static final double BANK_TAPER_BLOCKS = 8.0;
+    private static final double BANK_TAPER_BLOCKS = 20.0;
     /** Bank climb per block away from the waterline (blocks of rise per horizontal block). Lower = gentler. */
-    private static final double BANK_TAPER_SLOPE = 1.0;
+    private static final double BANK_TAPER_SLOPE = 0.35;
     /** Water surface sits this many blocks below the coarse terrain elevation. Primary anti-flood knob. */
     private static final int WATER_INSET_BLOCKS = 1;
     /**
@@ -166,6 +167,18 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 - WATER_INSET_BLOCKS;
         int seaLevelY = HeightConverter.convertToMinecraftHeight((short) 0, scale);
 
+        // Stop at the real ocean. Probe the FINE generated terrain (the same heightmap the fluid
+        // picker reads): if this column is already at or below sea level it IS the ocean, so emit
+        // nothing and let the vanilla ocean fill take over. The channel then ends exactly at the
+        // waterline -- no dry "wall" stranded inland (the round-7 coarse-contour stop did that),
+        // no sub-sea trench across the ocean floor ("no Moses"), and no drained band where the
+        // fluid picker would punch dry air beneath the sea. Inland this never triggers (terrain is
+        // above sea level), so rivers flow freely until they actually reach the coast.
+        int fineSurfaceY = sampleFineSurfaceY(blockX, blockZ);
+        if (fineSurfaceY != UNKNOWN_SURFACE_Y && fineSurfaceY <= seaLevelY) {
+            return null;
+        }
+
         // Mouth drawdown: near the sea, cap the surface to a gentle ramp up from sea level so the
         // river meets the ocean flush instead of perching above it (coarse height over-predicts
         // across fine-scale gulfs/coastlines). Far inland the cap exceeds the terrain and does
@@ -177,11 +190,12 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             }
         }
 
-        // Stop at the sea: once the surface has been drawn down to sea level the river has reached
-        // the ocean. Emit no column so it neither places water nor carves a sub-sea trench across
-        // the ocean floor ("no Moses") — vanilla ocean fill takes over from here.
-        if (waterSurfaceY <= seaLevelY) {
-            return null;
+        // Never let the river's water surface sit below sea level: floor it at the base level so the
+        // mouth meets the ocean flush instead of perching, while the bed clamp below guarantees the
+        // channel never incises beneath the sea. The actual hand-off to the ocean happens at the
+        // fine-terrain gate above; here we just keep the surface well-behaved as it ramps to the coast.
+        if (waterSurfaceY < seaLevelY) {
+            waterSurfaceY = seaLevelY;
         }
 
         int bedY;
@@ -204,6 +218,39 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         }
 
         return new RiverColumn(waterSurfaceY, bedY);
+    }
+
+    /** Sentinel returned by {@link #sampleFineSurfaceY} when fine terrain data is not ready for a column. */
+    private static final int UNKNOWN_SURFACE_Y = Integer.MIN_VALUE;
+
+    /**
+     * Surface block-Y of the <i>fine</i> generated terrain at a column — the very heightmap the
+     * fluid picker reads. Used only to detect when a river has reached the real ocean (fine surface
+     * at or below sea level) so the channel can hand off to the vanilla ocean fill exactly at the
+     * waterline. Heightmap tiles are cached by {@link LocalTerrainProvider} (and the fluid picker
+     * already fetches them for every column), so for terrain the world is generating this is a cheap
+     * array lookup. Returns {@link #UNKNOWN_SURFACE_Y} if the data is not ready — the caller then does
+     * not gate, so worldgen never blocks on the probe.
+     */
+    private int sampleFineSurfaceY(int blockX, int blockZ) {
+        try {
+            int tileSize = TerrainDiffusionConfig.tileSize();
+            int tileShift = Integer.numberOfTrailingZeros(tileSize);
+            int blockStartX = (blockX >> tileShift) << tileShift;
+            int blockStartZ = (blockZ >> tileShift) << tileShift;
+            int blockEndX = blockStartX + tileSize;
+            int blockEndZ = blockStartZ + tileSize;
+            LocalTerrainProvider.HeightmapData data = LocalTerrainProvider.getInstance()
+                    .fetchHeightmap(blockStartZ, blockStartX, blockEndZ, blockEndX);
+            if (data == null || data.heightmap == null) {
+                return UNKNOWN_SURFACE_Y;
+            }
+            int lx = Math.max(0, Math.min(data.width - 1, blockX - blockStartX));
+            int lz = Math.max(0, Math.min(data.height - 1, blockZ - blockStartZ));
+            return HeightConverter.convertToMinecraftHeight(data.heightmap[lz][lx]);
+        } catch (Exception e) {
+            return UNKNOWN_SURFACE_Y; // never block worldgen on a probe failure
+        }
     }
 
     /**
