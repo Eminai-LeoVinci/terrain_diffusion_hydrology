@@ -30,10 +30,10 @@
         "min_inclusive": -60.0,
         "when_in_range": {
           "type": "minecraft:add",
-          "argument1": -0.15,
+          "argument1": -0.30,
           "argument2": {
             "type": "minecraft:mul",
-            "argument1": -0.05,
+            "argument1": -0.10,
             "argument2": {
               "type": "minecraft:noise",
               "noise": "minecraft:noodle_thickness",
@@ -47,7 +47,7 @@
     },
     "argument2": {
       "type": "minecraft:mul",
-      "argument1": 1.2,
+      "argument1": 1.1,
       "argument2": {
         "type": "minecraft:max",
         "argument1": {

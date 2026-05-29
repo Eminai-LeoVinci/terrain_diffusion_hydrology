@@ -62,7 +62,7 @@
                     "type": "minecraft:clamp",
                     "input": {
                       "type": "minecraft:add",
-                      "argument1": 0.0,
+                      "argument1": 0.08,
                       "argument2": {
                         "type": "minecraft:noise",
                         "noise": "minecraft:cave_cheese",
