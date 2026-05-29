@@ -365,7 +365,16 @@ public final class ExplorerServer {
             int centerJ = cj * 256 + panJ;
             int half    = detailSize / 2;
 
-            final int stride = 2;                       // one overlay pixel per `stride` blocks
+            // The detail window is addressed in NATIVE coords (native = world / scale), exactly like
+            // detail.png. RiverProvider#sample, however, expects WORLD block coords -- it is the same
+            // call the chunk generator makes, and CachedCoarseRiverProvider divides by (coarseToNative *
+            // scale) internally. So each native column must be scaled up to world before sampling;
+            // otherwise on a scaled world we probe a point `scale`x too close to the origin, hit no
+            // channel, and the overlay returns fully transparent (the "detail map shows no rivers" bug).
+            // Image geometry stays in native space so the PNG still lines up over detail.png.
+            int scale = Math.max(1, WorldScaleManager.getCurrentScale());
+
+            final int stride = 2;                       // one overlay pixel per `stride` native blocks
             int H = Math.max(1, detailSize / stride);
             int W = Math.max(1, detailSize / stride);
             float[][] rgba = new float[4][H * W];       // all-zero ⇒ fully transparent by default
@@ -373,10 +382,10 @@ public final class ExplorerServer {
             RiverProvider provider = Rivers.provider();
             if (provider instanceof CachedCoarseRiverProvider) {
                 for (int r = 0; r < H; r++) {
-                    int blockZ = centerI - half + r * stride; // row = native i = Z
+                    int worldZ = (centerI - half + r * stride) * scale; // row = native i = Z → world
                     for (int c = 0; c < W; c++) {
-                        int blockX = centerJ - half + c * stride; // col = native j = X
-                        RiverProvider.RiverColumn col = provider.sample(blockX, blockZ);
+                        int worldX = (centerJ - half + c * stride) * scale; // col = native j = X → world
+                        RiverProvider.RiverColumn col = provider.sample(worldX, worldZ);
                         if (col == null || col.bedY > col.waterSurfaceY) {
                             continue; // null = no river / ocean; bed above surface = dry bank
                         }
