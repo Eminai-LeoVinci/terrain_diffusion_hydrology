@@ -36,6 +36,7 @@ public final class WorldScaleSettingsScreen extends Screen {
     private static final Component LABEL_TEXT = Component.translatable("terrain-diffusion-mc.world_settings.scale");
     private static final Component DESCRIPTION_TEXT = Component.translatable("terrain-diffusion-mc.world_settings.world_scale_description");
     private static final Component BETA_DESCRIPTION_TEXT = Component.translatable("terrain-diffusion-mc.world_settings.climate_beta_description");
+    private static final Component RIVERS_DESCRIPTION_TEXT = Component.translatable("terrain-diffusion-mc.world_settings.rivers_description");
     private static final Component ERROR_TEXT = Component.translatable("terrain-diffusion-mc.world_settings.scale_error")
             .withStyle(ChatFormatting.RED);
 
@@ -44,11 +45,14 @@ public final class WorldScaleSettingsScreen extends Screen {
     private StringWidget validationTextWidget;
     private Button climateBetaButton;
     private boolean climateBetaEnabled;
+    private Button riversButton;
+    private boolean riversEnabled;
 
     public WorldScaleSettingsScreen(Screen parentScreen) {
         super(Component.translatable("terrain-diffusion-mc.world_settings.title"));
         this.parentScreen = parentScreen;
         this.climateBetaEnabled = WorldScaleSelectionState.getPendingClimateBetaEnabledOrDefault();
+        this.riversEnabled = WorldScaleSelectionState.getPendingRiversEnabledOrDefault();
     }
 
     @Override
@@ -77,14 +81,21 @@ public final class WorldScaleSettingsScreen extends Screen {
         }).bounds(centerX - TOGGLE_BUTTON_WIDTH / 2, centerY, TOGGLE_BUTTON_WIDTH, BUTTON_HEIGHT).build();
         this.addRenderableWidget(climateBetaButton);
 
+        addCenteredTextWidget(RIVERS_DESCRIPTION_TEXT, centerX, centerY + 24, 0xAAAAAA);
+        riversButton = Button.builder(riversButtonText(), b -> {
+            riversEnabled = !riversEnabled;
+            riversButton.setMessage(riversButtonText());
+        }).bounds(centerX - TOGGLE_BUTTON_WIDTH / 2, centerY + 36, TOGGLE_BUTTON_WIDTH, BUTTON_HEIGHT).build();
+        this.addRenderableWidget(riversButton);
+
         this.addRenderableWidget(Button.builder(Component.translatable("gui.done"), b -> onDonePressed())
-                .bounds(centerX - BUTTON_WIDTH - 5, centerY + 34, BUTTON_WIDTH, BUTTON_HEIGHT)
+                .bounds(centerX - BUTTON_WIDTH - 5, centerY + 70, BUTTON_WIDTH, BUTTON_HEIGHT)
                 .build());
         this.addRenderableWidget(Button.builder(Component.translatable("gui.cancel"), b -> onClose())
-                .bounds(centerX + 5, centerY + 34, BUTTON_WIDTH, BUTTON_HEIGHT)
+                .bounds(centerX + 5, centerY + 70, BUTTON_WIDTH, BUTTON_HEIGHT)
                 .build());
 
-        validationTextWidget = new StringWidget(0, centerY + 60, this.width, 9, Component.empty(), this.font);
+        validationTextWidget = new StringWidget(0, centerY + 96, this.width, 9, Component.empty(), this.font);
         this.addRenderableWidget(validationTextWidget);
     }
 
@@ -103,6 +114,13 @@ public final class WorldScaleSettingsScreen extends Screen {
                 climateBetaEnabled
                         ? "terrain-diffusion-mc.world_settings.climate_beta_on"
                         : "terrain-diffusion-mc.world_settings.climate_beta_off");
+    }
+
+    private Component riversButtonText() {
+        return Component.translatable(
+                riversEnabled
+                        ? "terrain-diffusion-mc.world_settings.rivers_on"
+                        : "terrain-diffusion-mc.world_settings.rivers_off");
     }
 
     @Override
@@ -128,7 +146,7 @@ public final class WorldScaleSettingsScreen extends Screen {
                 return;
             }
             applyWorldHeightForScale(selectedScale);
-            WorldScaleSelectionState.setPendingSettings(selectedScale, climateBetaEnabled);
+            WorldScaleSelectionState.setPendingSettings(selectedScale, climateBetaEnabled, riversEnabled);
             onClose();
         } catch (NumberFormatException exception) {
             validationTextWidget.setMessage(ERROR_TEXT);

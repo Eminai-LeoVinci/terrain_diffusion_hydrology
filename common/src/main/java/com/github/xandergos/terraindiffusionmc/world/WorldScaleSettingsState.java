@@ -14,17 +14,20 @@ public final class WorldScaleSettingsState extends SavedData {
     private static final Codec<WorldScaleSettingsState> CODEC = RecordCodecBuilder.create(instance -> instance.group(
             Codec.INT.optionalFieldOf("scale", WorldScaleManager.DEFAULT_SCALE).forGetter(WorldScaleSettingsState::getScale),
             Codec.BOOL.optionalFieldOf("explicit_scale", false).forGetter(WorldScaleSettingsState::hasExplicitScale),
-            Codec.BOOL.optionalFieldOf("use_climate_beta", WorldScaleManager.DEFAULT_USE_CLIMATE_BETA).forGetter(WorldScaleSettingsState::isClimateBetaEnabled)
+            Codec.BOOL.optionalFieldOf("use_climate_beta", WorldScaleManager.DEFAULT_USE_CLIMATE_BETA).forGetter(WorldScaleSettingsState::isClimateBetaEnabled),
+            Codec.BOOL.optionalFieldOf("use_rivers", WorldScaleManager.DEFAULT_USE_RIVERS).forGetter(WorldScaleSettingsState::isRiversEnabled)
     ).apply(instance, WorldScaleSettingsState::new));
 
     private int scale;
     private boolean explicitScale;
     private boolean climateBetaEnabled;
+    private boolean riversEnabled;
 
-    private WorldScaleSettingsState(int configuredScale, boolean hasExplicitScale, boolean useClimateBeta) {
+    private WorldScaleSettingsState(int configuredScale, boolean hasExplicitScale, boolean useClimateBeta, boolean useRivers) {
         this.scale = WorldScaleManager.clampScale(configuredScale);
         this.explicitScale = hasExplicitScale;
         this.climateBetaEnabled = useClimateBeta;
+        this.riversEnabled = useRivers;
     }
 
     /**
@@ -34,7 +37,8 @@ public final class WorldScaleSettingsState extends SavedData {
         return new WorldScaleSettingsState(
                 WorldScaleManager.DEFAULT_SCALE,
                 false,
-                WorldScaleManager.DEFAULT_USE_CLIMATE_BETA);
+                WorldScaleManager.DEFAULT_USE_CLIMATE_BETA,
+                WorldScaleManager.DEFAULT_USE_RIVERS);
     }
 
     /**
@@ -65,6 +69,13 @@ public final class WorldScaleSettingsState extends SavedData {
     }
 
     /**
+     * Returns whether Terrain Diffusion's native river generator should run for this world.
+     */
+    public boolean isRiversEnabled() {
+        return riversEnabled;
+    }
+
+    /**
      * Applies a new persisted world scale and marks the state dirty.
      */
     public void setScale(int configuredScale) {
@@ -82,12 +93,21 @@ public final class WorldScaleSettingsState extends SavedData {
     }
 
     /**
+     * Applies whether Terrain Diffusion's native river generator should run for this world.
+     */
+    public void setRiversEnabled(boolean enabled) {
+        this.riversEnabled = enabled;
+        setDirty();
+    }
+
+    /**
      * Applies all persisted terrain diffusion world settings and marks the state dirty.
      */
-    public void setSettings(int configuredScale, boolean useClimateBeta) {
+    public void setSettings(int configuredScale, boolean useClimateBeta, boolean useRivers) {
         this.scale = WorldScaleManager.clampScale(configuredScale);
         this.explicitScale = true;
         this.climateBetaEnabled = useClimateBeta;
+        this.riversEnabled = useRivers;
         setDirty();
     }
 }

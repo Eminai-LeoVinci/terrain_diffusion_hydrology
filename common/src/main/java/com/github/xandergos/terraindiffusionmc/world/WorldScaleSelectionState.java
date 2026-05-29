@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class WorldScaleSelectionState {
     private static final AtomicReference<Integer> PENDING_SCALE = new AtomicReference<>();
     private static final AtomicReference<Boolean> PENDING_CLIMATE_BETA_ENABLED = new AtomicReference<>();
+    private static final AtomicReference<Boolean> PENDING_RIVERS_ENABLED = new AtomicReference<>();
 
     private WorldScaleSelectionState() {
     }
@@ -30,11 +31,19 @@ public final class WorldScaleSelectionState {
     }
 
     /**
+     * Stores whether the world creation UI should enable native river generation.
+     */
+    public static void setPendingRiversEnabled(boolean enabled) {
+        PENDING_RIVERS_ENABLED.set(enabled);
+    }
+
+    /**
      * Stores all pending world-creation terrain settings at once.
      */
-    public static void setPendingSettings(int selectedScale, boolean climateBetaEnabled) {
+    public static void setPendingSettings(int selectedScale, boolean climateBetaEnabled, boolean riversEnabled) {
         setPendingScale(selectedScale);
         setPendingClimateBetaEnabled(climateBetaEnabled);
+        setPendingRiversEnabled(riversEnabled);
     }
 
     /**
@@ -49,6 +58,13 @@ public final class WorldScaleSelectionState {
      */
     public static Boolean consumePendingClimateBetaEnabled() {
         return PENDING_CLIMATE_BETA_ENABLED.getAndSet(null);
+    }
+
+    /**
+     * Returns and clears the pending rivers flag, if any.
+     */
+    public static Boolean consumePendingRiversEnabled() {
+        return PENDING_RIVERS_ENABLED.getAndSet(null);
     }
 
     /**
@@ -67,5 +83,15 @@ public final class WorldScaleSelectionState {
         return pendingClimateBetaEnabled != null
                 ? pendingClimateBetaEnabled
                 : WorldScaleManager.DEFAULT_USE_CLIMATE_BETA;
+    }
+
+    /**
+     * Returns the currently selected pending rivers flag, or the default if none is set.
+     */
+    public static boolean getPendingRiversEnabledOrDefault() {
+        Boolean pendingRiversEnabled = PENDING_RIVERS_ENABLED.get();
+        return pendingRiversEnabled != null
+                ? pendingRiversEnabled
+                : WorldScaleManager.DEFAULT_USE_RIVERS;
     }
 }

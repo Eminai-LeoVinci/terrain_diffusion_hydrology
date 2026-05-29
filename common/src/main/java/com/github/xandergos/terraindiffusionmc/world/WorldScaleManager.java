@@ -8,11 +8,13 @@ import net.minecraft.server.level.ServerLevel;
 public final class WorldScaleManager {
     public static final int DEFAULT_SCALE = 2;
     public static final boolean DEFAULT_USE_CLIMATE_BETA = false;
+    public static final boolean DEFAULT_USE_RIVERS = false;
     private static final int MIN_SCALE = 1;
     public static final int MAX_SCALE = 6;
 
     private static volatile int currentScale = DEFAULT_SCALE;
     private static volatile boolean currentClimateBetaEnabled = DEFAULT_USE_CLIMATE_BETA;
+    private static volatile boolean currentRiversEnabled = DEFAULT_USE_RIVERS;
 
     private WorldScaleManager() {
     }
@@ -30,13 +32,16 @@ public final class WorldScaleManager {
         if (!worldScaleSettingsState.hasExplicitScale()) {
             Integer pendingScale = WorldScaleSelectionState.consumePendingScale();
             Boolean pendingClimateBeta = WorldScaleSelectionState.consumePendingClimateBetaEnabled();
+            Boolean pendingRivers = WorldScaleSelectionState.consumePendingRiversEnabled();
             int resolvedScale = pendingScale != null ? pendingScale : DEFAULT_SCALE;
             boolean resolvedClimateBeta = pendingClimateBeta != null ? pendingClimateBeta : DEFAULT_USE_CLIMATE_BETA;
-            worldScaleSettingsState.setSettings(resolvedScale, resolvedClimateBeta);
+            boolean resolvedRivers = pendingRivers != null ? pendingRivers : DEFAULT_USE_RIVERS;
+            worldScaleSettingsState.setSettings(resolvedScale, resolvedClimateBeta, resolvedRivers);
         }
 
         currentScale = clampScale(worldScaleSettingsState.getScale());
         currentClimateBetaEnabled = worldScaleSettingsState.isClimateBetaEnabled();
+        currentRiversEnabled = worldScaleSettingsState.isRiversEnabled();
     }
 
     /**
@@ -51,6 +56,13 @@ public final class WorldScaleManager {
      */
     public static boolean isClimateBetaEnabled() {
         return currentClimateBetaEnabled;
+    }
+
+    /**
+     * Returns whether Terrain Diffusion's native river generator should carve and fill rivers.
+     */
+    public static boolean isRiversEnabled() {
+        return currentRiversEnabled;
     }
 
     /**
@@ -72,6 +84,16 @@ public final class WorldScaleManager {
                 .computeIfAbsent(WorldScaleSettingsState.TYPE);
         worldScaleSettingsState.setClimateBetaEnabled(enabled);
         currentClimateBetaEnabled = enabled;
+    }
+
+    /**
+     * Updates the current world's river setting and persists it immediately.
+     */
+    public static void setCurrentRiversEnabled(ServerLevel serverWorld, boolean enabled) {
+        WorldScaleSettingsState worldScaleSettingsState = serverWorld.getDataStorage()
+                .computeIfAbsent(WorldScaleSettingsState.TYPE);
+        worldScaleSettingsState.setRiversEnabled(enabled);
+        currentRiversEnabled = enabled;
     }
 
     /**

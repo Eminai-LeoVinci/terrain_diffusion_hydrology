@@ -7,5 +7,8 @@
   "terrain-diffusion-mc.world_settings.scale_error": "Scale must be an integer between 1 and 6",
   "terrain-diffusion-mc.world_settings.climate_beta_description": "Experimental biome climate beta channel.",
   "terrain-diffusion-mc.world_settings.climate_beta_on": "Climate Beta: ON",
-  "terrain-diffusion-mc.world_settings.climate_beta_off": "Climate Beta: OFF"
+  "terrain-diffusion-mc.world_settings.climate_beta_off": "Climate Beta: OFF",
+  "terrain-diffusion-mc.world_settings.rivers_description": "Experimental native rivers that carve channels and flow to the ocean.",
+  "terrain-diffusion-mc.world_settings.rivers_on": "Rivers: ON",
+  "terrain-diffusion-mc.world_settings.rivers_off": "Rivers: OFF"
 }
