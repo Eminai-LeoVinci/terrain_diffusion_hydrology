@@ -4,6 +4,8 @@ import com.github.xandergos.terraindiffusionmc.biome.BiomePalette;
 import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider.HeightmapData;
+import com.github.xandergos.terraindiffusionmc.world.river.RiverProvider;
+import com.github.xandergos.terraindiffusionmc.world.river.Rivers;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.levelgen.Aquifer;
 
@@ -43,6 +45,18 @@ public final class TerrainDiffusionFluidPicker implements Aquifer.FluidPicker {
 
     @Override
     public Aquifer.FluidStatus computeFluid(int x, int y, int z) {
+        // Native rivers: fill the carved channel up to its local water surface (which may sit well
+        // above sea level for an inland river), while keeping deep cave below the bed dry.
+        if (WorldScaleManager.isRiversEnabled()) {
+            RiverProvider.RiverColumn river = Rivers.provider().sample(x, z);
+            if (river != null) {
+                if (y <= river.waterSurfaceY && y >= river.bedY - RIVER_SEAFLOOR_SEEP_DEPTH) {
+                    return new Aquifer.FluidStatus(river.waterSurfaceY, Blocks.WATER.defaultBlockState());
+                }
+                return DRY;
+            }
+        }
+
         Column column = sampleColumn(x, z);
         if (column == null) {
             return y >= UNKNOWN_COLUMN_MIN_WATER_Y ? WATER : DRY;

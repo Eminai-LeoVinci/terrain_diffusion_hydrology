@@ -53,7 +53,7 @@
     "preliminary_surface_level": {
       "type": "terrain-diffusion-mc:terrain_diffusion"
     },
-    "final_density": "terrain-diffusion-mc:terrain_diffusion_vanilla_caves",
+    "final_density": "terrain-diffusion-mc:terrain_diffusion_caves_rivers",
     "vein_toggle": 0,
     "vein_ridged": 0,
     "vein_gap": 0

@@ -1,0 +1,7 @@
+{
+  "type": "minecraft:min",
+  "argument1": "terrain-diffusion-mc:terrain_diffusion_vanilla_caves",
+  "argument2": {
+    "type": "terrain-diffusion-mc:river"
+  }
+}

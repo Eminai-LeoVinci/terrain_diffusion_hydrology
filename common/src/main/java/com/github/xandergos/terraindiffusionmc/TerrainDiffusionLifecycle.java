@@ -8,6 +8,7 @@ import com.github.xandergos.terraindiffusionmc.pipeline.PipelineModels;
 import com.github.xandergos.terraindiffusionmc.world.TerrainDiffusionBiomeSource;
 import com.github.xandergos.terraindiffusionmc.world.TerrainDiffusionDensityFunction;
 import com.github.xandergos.terraindiffusionmc.world.WorldScaleManager;
+import com.github.xandergos.terraindiffusionmc.world.river.RiverCarvingDensityFunction;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.context.CommandContext;
 import net.minecraft.commands.CommandSourceStack;
@@ -35,6 +36,7 @@ public final class TerrainDiffusionLifecycle {
     public static final String MOD_ID = "terrain-diffusion-mc";
     private static final Logger LOG = LoggerFactory.getLogger(TerrainDiffusionLifecycle.class);
     public static final Identifier TERRAIN_DIFFUSION_ID = Identifier.fromNamespaceAndPath(MOD_ID, "terrain_diffusion");
+    public static final Identifier RIVER_ID = Identifier.fromNamespaceAndPath(MOD_ID, "river");
     private static boolean initialized;
 
     private TerrainDiffusionLifecycle() {
@@ -74,6 +76,7 @@ public final class TerrainDiffusionLifecycle {
      */
     public static void registerDensityFunctionCodecs(CodecRegistrar<MapCodec<? extends DensityFunction>> registrar) {
         registrar.register(TERRAIN_DIFFUSION_ID, TerrainDiffusionDensityFunction.CODEC);
+        registrar.register(RIVER_ID, RiverCarvingDensityFunction.CODEC);
     }
 
     @FunctionalInterface
