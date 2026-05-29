@@ -74,6 +74,10 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final double WIDTH_PER_SQRT_FLOW = 0.8;
     /** Deepest carve below the water surface, at the channel centreline (tapers to 0 at the banks). */
     private static final int MAX_CHANNEL_DEPTH_BLOCKS = 4;
+    /** Blocks the carved dry bank extends beyond the water channel's half-width before terrain resumes. */
+    private static final double BANK_TAPER_BLOCKS = 8.0;
+    /** Bank climb per block away from the waterline (blocks of rise per horizontal block). Lower = gentler. */
+    private static final double BANK_TAPER_SLOPE = 1.0;
     /** Water surface sits this many blocks below the coarse terrain elevation. Primary anti-flood knob. */
     private static final int WATER_INSET_BLOCKS = 1;
     /**
@@ -146,30 +150,58 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         }
 
         RiverRouting.Sample s = routing.sampleColumn(blockX, blockZ);
-        if (!s.inChannel) {
+        double halfWidth = s.halfWidthBlocks;
+        if (halfWidth <= 1e-6) {
+            return null;
+        }
+        // Carve the water channel (within the half-width) plus a tapered dry bank just outside it,
+        // so the river edge slopes into the terrain instead of being cut as a vertical wall.
+        double bankOuter = halfWidth + BANK_TAPER_BLOCKS;
+        if (s.distanceBlocks > bankOuter) {
             return null;
         }
 
         double clampedMeters = Math.max(-32768.0, Math.min(32767.0, s.waterSurfaceMeters));
         int waterSurfaceY = HeightConverter.convertToMinecraftHeight((short) Math.round(clampedMeters), scale)
                 - WATER_INSET_BLOCKS;
+        int seaLevelY = HeightConverter.convertToMinecraftHeight((short) 0, scale);
 
         // Mouth drawdown: near the sea, cap the surface to a gentle ramp up from sea level so the
         // river meets the ocean flush instead of perching above it (coarse height over-predicts
         // across fine-scale gulfs/coastlines). Far inland the cap exceeds the terrain and does
         // nothing; oceanDistanceBlocks < 0 means no sea was found downstream in-region -> no cap.
         if (s.oceanDistanceBlocks >= 0.0) {
-            int seaLevelY = HeightConverter.convertToMinecraftHeight((short) 0, scale);
             int rampCapY = seaLevelY + (int) Math.round(s.oceanDistanceBlocks * OCEAN_RAMP_RISE_PER_BLOCK);
             if (rampCapY < waterSurfaceY) {
                 waterSurfaceY = rampCapY;
             }
         }
 
-        // Parabolic cross-section: deepest at the centreline (frac 0), tapering to the banks (frac 1).
-        double frac = s.halfWidthBlocks > 1e-6 ? Math.min(1.0, s.distanceBlocks / s.halfWidthBlocks) : 1.0;
-        int depthBlocks = (int) Math.round(MAX_CHANNEL_DEPTH_BLOCKS * (1.0 - frac * frac));
-        int bedY = waterSurfaceY - Math.max(0, depthBlocks);
+        // Stop at the sea: once the surface has been drawn down to sea level the river has reached
+        // the ocean. Emit no column so it neither places water nor carves a sub-sea trench across
+        // the ocean floor ("no Moses") — vanilla ocean fill takes over from here.
+        if (waterSurfaceY <= seaLevelY) {
+            return null;
+        }
+
+        int bedY;
+        if (s.distanceBlocks <= halfWidth) {
+            // Underwater channel: parabolic cross-section, deepest at the centreline (frac 0),
+            // rising to the water surface at the bank edge (frac 1).
+            double frac = s.distanceBlocks / halfWidth;
+            int depthBlocks = (int) Math.round(MAX_CHANNEL_DEPTH_BLOCKS * (1.0 - frac * frac));
+            bedY = waterSurfaceY - Math.max(0, depthBlocks);
+        } else {
+            // Dry bank: ramp the carved surface up from the waterline so the edge slopes into the
+            // surrounding terrain. The carve self-limits where this rises above the natural terrain
+            // (min() keeps terrain), so only over-steep banks get shaved back.
+            double over = s.distanceBlocks - halfWidth;
+            bedY = waterSurfaceY + (int) Math.round(over * BANK_TAPER_SLOPE);
+        }
+        // Never incise below sea level (base level): keeps the mouth flush and prevents sub-sea trenches.
+        if (bedY < seaLevelY) {
+            bedY = seaLevelY;
+        }
 
         return new RiverColumn(waterSurfaceY, bedY);
     }
