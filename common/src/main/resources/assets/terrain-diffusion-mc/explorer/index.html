@@ -308,7 +308,7 @@
 
   .map-img.loading { opacity: 0.35; }
 
-  #coarse-img { image-rendering: pixelated; }
+  #coarse-img, #coarse-rivers { image-rendering: pixelated; }
 
   .map-placeholder {
     position: absolute;
@@ -592,6 +592,7 @@
         <button id="coarse-zoom-in">Zoom In</button>
         <button id="coarse-zoom-out">Zoom Out</button>
         <span class="coord-scale-lbl" id="coarse-zoom-label">100x100</span>
+        <label class="toggle-label" style="margin-left:6px; color:var(--text);" title="Overlay the carved river network on the coarse map"><input type="checkbox" id="rivers-toggle"> Rivers</label>
         <span class="panel-info" id="coarse-info">click a tile to load detail</span>
       </div>
       <div class="nav-grid">
@@ -599,6 +600,7 @@
         <button class="pan-btn btn-left"  id="coarse-left">←</button>
         <div class="map-container" id="coarse-container">
           <img id="coarse-img" class="map-img" alt="coarse map">
+          <img id="coarse-rivers" alt="river overlay" style="position:absolute; inset:0; width:100%; height:100%; display:none; pointer-events:none; z-index:3;">
           <div class="tile-marker" id="tile-marker"></div>
           <div class="you-marker" id="coarse-you-marker"><span>you are here</span></div>
           <div class="spinner" id="coarse-spinner"></div>
@@ -752,6 +754,8 @@
   const btnStats        = document.getElementById('btn-stats');
   const coarseContainer = document.getElementById('coarse-container');
   const coarseImg       = document.getElementById('coarse-img');
+  const coarseRivers    = document.getElementById('coarse-rivers');
+  const riversToggle    = document.getElementById('rivers-toggle');
   const coarseSpinner   = document.getElementById('coarse-spinner');
   const coarsePlaceholder = document.getElementById('coarse-placeholder');
   const coarseInfo      = document.getElementById('coarse-info');
@@ -923,6 +927,23 @@
     return url;
   }
 
+  function riversUrl() {
+    const { seed, coarseOffsetI, coarseOffsetJ, coarseWindow } = state;
+    const ci0 = coarseOffsetI - coarseWindow, ci1 = coarseOffsetI + coarseWindow;
+    const cj0 = coarseOffsetJ - coarseWindow, cj1 = coarseOffsetJ + coarseWindow;
+    return `/api/rivers.png?ci0=${ci0}&ci1=${ci1}&cj0=${cj0}&cj1=${cj1}&_s=${seed}`;
+  }
+
+  function updateRiversOverlay() {
+    if (riversToggle.checked) {
+      coarseRivers.src = riversUrl();
+      coarseRivers.style.display = 'block';
+    } else {
+      coarseRivers.style.display = 'none';
+      coarseRivers.removeAttribute('src');
+    }
+  }
+
   function detailUrl() {
     const { seed, detailCI: ci, detailCJ: cj, detailPanI: pi, detailPanJ: pj, detailMode: mode } = state;
     const betaStamp = state.climateBetaEnabled ? 1 : 0;
@@ -936,6 +957,7 @@
     coarseSpinner.classList.add('active');
     coarsePlaceholder.style.display = 'none';
     coarseImg.src = coarseUrl();
+    updateRiversOverlay();
   }
 
   async function loadCoarseData() {
@@ -999,6 +1021,7 @@
     coarseSpinner.classList.remove('active');
     statusBar.textContent = 'Error loading coarse map';
   };
+  coarseRivers.onerror = () => { coarseRivers.style.display = 'none'; };
   detailImg.onload = () => {
     detailImg.classList.remove('loading');
     detailSpinner.classList.remove('active');
@@ -1140,6 +1163,12 @@
     Object.entries(channels).forEach(([name, data]) => {
       html += `<div class="ht-row"><span class="ht-label">${name}</span><span class="ht-val">${data[row][col].toFixed(1)}</span></div>`;
     });
+    // Block coords of this coarse cell's centre + a ready /tp (handy for jumping to a river).
+    const scale = state.coordScale || 1;
+    const mcX = Math.round((cj + 0.5) * 256 * scale);
+    const mcZ = Math.round((ci + 0.5) * 256 * scale);
+    html += `<div class="ht-row"><span class="ht-label">block</span><span class="ht-val">${mcX}, ${mcZ}</span></div>`;
+    html += `<div class="ht-coord" style="margin-top:5px; color:var(--accent);">/tp ${mcX} ~ ${mcZ}</div>`;
     showTooltip(e, html);
   });
   coarseImg.addEventListener('mouseleave', hideTooltip);
@@ -1257,6 +1286,9 @@
 
   // ── Filter toggle ──
   filterEnable.addEventListener('change', loadCoarse);
+
+  // ── Rivers overlay toggle ──
+  riversToggle.addEventListener('change', updateRiversOverlay);
 
   // ── Stats ──
   btnStats.addEventListener('click', async () => {

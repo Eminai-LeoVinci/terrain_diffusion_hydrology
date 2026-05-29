@@ -7,6 +7,9 @@ import com.github.xandergos.terraindiffusionmc.pipeline.BiomeClassifier;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider;
 import com.github.xandergos.terraindiffusionmc.pipeline.WorldPipelineModelConfig;
 import com.github.xandergos.terraindiffusionmc.world.WorldScaleManager;
+import com.github.xandergos.terraindiffusionmc.world.river.CachedCoarseRiverProvider;
+import com.github.xandergos.terraindiffusionmc.world.river.RiverProvider;
+import com.github.xandergos.terraindiffusionmc.world.river.Rivers;
 import com.google.gson.Gson;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -88,6 +91,7 @@ public final class ExplorerServer {
         server.createContext("/api/seed", ExplorerServer::handleSeed);
         server.createContext("/api/new_seed", ExplorerServer::handleNewSeed);
         server.createContext("/api/coarse.png", ExplorerServer::handleCoarsePng);
+        server.createContext("/api/rivers.png", ExplorerServer::handleRiversPng);
         server.createContext("/api/coarse_data.json", ExplorerServer::handleCoarseData);
         server.createContext("/api/coarse_stats", ExplorerServer::handleCoarseStats);
         server.createContext("/api/detail.png", ExplorerServer::handleDetailPng);
@@ -272,6 +276,64 @@ public final class ExplorerServer {
             ex.getResponseBody().write(png);
         } catch (Exception e) {
             LOG.error("coarse.png error", e);
+            sendError(ex, 400, e.getMessage());
+        } finally {
+            ex.close();
+        }
+    }
+
+    /**
+     * GET /api/rivers.png — transparent overlay of the carved river network for the coarse window.
+     *
+     * <p>Query params {@code ci0, ci1, cj0, cj1} match {@code coarse.png}, so the returned image is
+     * pixel-aligned with it (one pixel per coarse cell). River cells are tinted cyan&rarr;white by
+     * {@code log(flow accumulation)} so major trunks stand out from minor streams; every non-river
+     * cell is fully transparent. Returns a fully transparent image when no routing-backed provider is
+     * installed (e.g. before any world has loaded), so the client can request it unconditionally.</p>
+     */
+    private static void handleRiversPng(HttpExchange ex) throws IOException {
+        if (!ex.getRequestMethod().equalsIgnoreCase("GET")) { send405(ex); return; }
+        try {
+            Map<String, String> q = parseQuery(ex.getRequestURI());
+            int ci0 = getInt(q, "ci0", -50), ci1 = getInt(q, "ci1", 50);
+            int cj0 = getInt(q, "cj0", -50), cj1 = getInt(q, "cj1", 50);
+            int H = ci1 - ci0, W = cj1 - cj0;
+            if (H <= 0 || W <= 0) {
+                byte[] empty = toPng(new float[4][1], 1, 1);
+                ex.getResponseHeaders().set("Content-Type", "image/png");
+                ex.sendResponseHeaders(200, empty.length);
+                ex.getResponseBody().write(empty);
+                return;
+            }
+
+            float[][] rgba = new float[4][H * W]; // all-zero ⇒ fully transparent by default
+
+            RiverProvider provider = Rivers.provider();
+            if (provider instanceof CachedCoarseRiverProvider cc) {
+                float[] flow = cc.riverFlowGrid(ci0, ci1, cj0, cj1);
+                // Log-normalize over the visible river cells so trunks vs. creeks stay distinguishable.
+                float maxLog = 0f;
+                for (float f : flow) {
+                    if (f > 0f) maxLog = Math.max(maxLog, (float) Math.log1p(f));
+                }
+                for (int i = 0; i < H * W; i++) {
+                    if (flow[i] <= 0f) continue;
+                    float t = maxLog > 1e-6f ? clamp01((float) Math.log1p(flow[i]) / maxLog) : 1f;
+                    // cyan (small streams) → near-white (major trunks)
+                    rgba[0][i] = 0.15f + 0.70f * t;
+                    rgba[1][i] = 0.78f + 0.20f * t;
+                    rgba[2][i] = 0.95f + 0.05f * t;
+                    rgba[3][i] = 0.85f; // mostly opaque so the network reads over any base channel
+                }
+            }
+
+            byte[] png = toPng(rgba, H, W);
+            ex.getResponseHeaders().set("Content-Type", "image/png");
+            ex.getResponseHeaders().set("Cache-Control", "no-store, max-age=0");
+            ex.sendResponseHeaders(200, png.length);
+            ex.getResponseBody().write(png);
+        } catch (Exception e) {
+            LOG.error("rivers.png error", e);
             sendError(ex, 400, e.getMessage());
         } finally {
             ex.close();

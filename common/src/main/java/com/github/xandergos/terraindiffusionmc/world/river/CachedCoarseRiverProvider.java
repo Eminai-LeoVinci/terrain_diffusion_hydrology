@@ -154,6 +154,56 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         return new RiverColumn(waterSurfaceY, bedY);
     }
 
+    /**
+     * Per-cell river flow-accumulation grid for a coarse window — backs the explorer's river overlay.
+     *
+     * <p><b>Faithful preview:</b> this reuses the very same cached per-region {@link RiverRouting}s
+     * the carving density function queries, so what the overlay draws is exactly what the world will
+     * carve (region seams and all). Each entry is the cell's drainage accumulation when it is a river
+     * node, or {@code 0} when it is not. Indexing matches the explorer's {@code coarse.png}: row-major,
+     * {@code H = ci1-ci0} rows (Z) by {@code W = cj1-cj0} cols (X), with coarse cell
+     * {@code (ci0+r, cj0+c)} at {@code flow[r*W + c]}.</p>
+     *
+     * <p>Safe to call off the chunk-gen path (e.g. the explorer HTTP thread): region builds route
+     * through the same {@link #regionFor} dedup + inference-thread fetch as {@link #sample}.</p>
+     */
+    public float[] riverFlowGrid(int ci0, int ci1, int cj0, int cj1) {
+        int H = Math.max(0, ci1 - ci0);
+        int W = Math.max(0, cj1 - cj0);
+        float[] flow = new float[H * W];
+        java.util.HashSet<Long> failedRegions = new java.util.HashSet<>();
+        for (int r = 0; r < H; r++) {
+            int ci = ci0 + r;
+            int regionRow = Math.floorDiv(ci + REGION_CELLS / 2, REGION_CELLS);
+            int fr0 = regionFetchOrigin(regionRow);
+            for (int c = 0; c < W; c++) {
+                int cj = cj0 + c;
+                int regionCol = Math.floorDiv(cj + REGION_CELLS / 2, REGION_CELLS);
+                long rkey = (((long) regionRow) << 32) | (regionCol & 0xffffffffL);
+                if (failedRegions.contains(rkey)) {
+                    continue;
+                }
+                RiverRouting routing;
+                try {
+                    routing = regionFor(regionRow, regionCol);
+                } catch (Exception e) {
+                    failedRegions.add(rkey); // already logged in regionFor; don't re-attempt this call
+                    continue;
+                }
+                if (routing == null) {
+                    continue;
+                }
+                int fc0 = regionFetchOrigin(regionCol);
+                int lr = ci - fr0;
+                int lc = cj - fc0;
+                if (lr >= 0 && lr < routing.rows() && lc >= 0 && lc < routing.cols() && routing.riverAt(lr, lc)) {
+                    flow[r * W + c] = routing.accumAt(lr, lc);
+                }
+            }
+        }
+        return flow;
+    }
+
     private RiverRouting regionFor(int regionRow, int regionCol) throws Exception {
         long key = (((long) regionRow) << 32) | (regionCol & 0xffffffffL);
         FutureTask<RiverRouting> task = regions.get(key);
@@ -176,18 +226,22 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         }
     }
 
-    private RiverRouting buildRegion(int regionRow, int regionCol) throws Exception {
-        int half = REGION_CELLS / 2;
-        int innerRow0 = regionRow * REGION_CELLS - half;
-        int innerCol0 = regionCol * REGION_CELLS - half;
-        int innerRow1 = innerRow0 + REGION_CELLS;
-        int innerCol1 = innerCol0 + REGION_CELLS;
+    /**
+     * Coarse-cell index of a region's fetched-grid origin (its {@code [0,*]}/{@code [*,0]} corner):
+     * the inner region's low edge minus the halo. Shared by {@link #buildRegion} (to fetch the grid)
+     * and {@link #riverFlowGrid} (to map a global coarse cell back into that grid's local routing
+     * coordinates) so the two can never disagree about where a region's cells live.
+     */
+    private static int regionFetchOrigin(int regionIndex) {
+        return regionIndex * REGION_CELLS - REGION_CELLS / 2 - HALO_CELLS;
+    }
 
+    private RiverRouting buildRegion(int regionRow, int regionCol) throws Exception {
         // Fetch range = inner region padded by the halo (coarse-cell indices; row = ci = Z, col = cj = X).
-        int fr0 = innerRow0 - HALO_CELLS;
-        int fc0 = innerCol0 - HALO_CELLS;
-        int fr1 = innerRow1 + HALO_CELLS;
-        int fc1 = innerCol1 + HALO_CELLS;
+        int fr0 = regionFetchOrigin(regionRow);
+        int fc0 = regionFetchOrigin(regionCol);
+        int fr1 = fr0 + REGION_CELLS + 2 * HALO_CELLS;
+        int fc1 = fc0 + REGION_CELLS + 2 * HALO_CELLS;
 
         int rows = fr1 - fr0;
         int cols = fc1 - fc0;
