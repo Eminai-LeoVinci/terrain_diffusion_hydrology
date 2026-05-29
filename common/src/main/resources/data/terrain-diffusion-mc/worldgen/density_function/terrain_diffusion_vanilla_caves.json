@@ -96,14 +96,7 @@
               "argument2": "minecraft:overworld/caves/spaghetti_roughness_function"
             }
           },
-          "argument2": {
-            "type": "minecraft:range_choice",
-            "input": "minecraft:overworld/caves/pillars",
-            "min_inclusive": -1000000.0,
-            "max_exclusive": 0.03,
-            "when_in_range": -1000000.0,
-            "when_out_of_range": "minecraft:overworld/caves/pillars"
-          }
+          "argument2": -1000000.0
         },
         "argument2": "minecraft:overworld/caves/noodle"
       }
@@ -147,7 +140,7 @@
                   "type": "minecraft:clamp",
                   "input": {
                     "type": "minecraft:add",
-                    "argument1": 0.17,
+                    "argument1": 0.27,
                     "argument2": {
                       "type": "minecraft:noise",
                       "noise": "minecraft:cave_cheese",
@@ -183,14 +176,7 @@
               "argument2": "minecraft:overworld/caves/spaghetti_roughness_function"
             }
           },
-          "argument2": {
-            "type": "minecraft:range_choice",
-            "input": "minecraft:overworld/caves/pillars",
-            "min_inclusive": -1000000.0,
-            "max_exclusive": 0.03,
-            "when_in_range": -1000000.0,
-            "when_out_of_range": "minecraft:overworld/caves/pillars"
-          }
+          "argument2": -1000000.0
         },
         "argument2": "minecraft:overworld/caves/noodle"
       }
