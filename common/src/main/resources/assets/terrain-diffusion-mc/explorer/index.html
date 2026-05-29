@@ -308,7 +308,7 @@
 
   .map-img.loading { opacity: 0.35; }
 
-  #coarse-img, #coarse-rivers { image-rendering: pixelated; }
+  #coarse-img, #coarse-rivers, #detail-rivers { image-rendering: pixelated; }
 
   .map-placeholder {
     position: absolute;
@@ -626,6 +626,7 @@
         <button class="pan-btn btn-left"  id="detail-left">←</button>
         <div class="map-container" id="detail-container">
           <img id="detail-img" class="map-img" alt="detail map" style="display:none">
+          <img id="detail-rivers" alt="river overlay" style="position:absolute; inset:0; width:100%; height:100%; display:none; pointer-events:none; z-index:3;">
           <div class="you-marker" id="detail-you-marker"><span>you are here</span></div>
           <div class="spinner" id="detail-spinner"></div>
           <div class="map-placeholder" id="detail-placeholder">Click coarse map to generate</div>
@@ -763,6 +764,7 @@
   const tileMarker      = document.getElementById('tile-marker');
   const coarseYouMarker = document.getElementById('coarse-you-marker');
   const detailImg       = document.getElementById('detail-img');
+  const detailRivers    = document.getElementById('detail-rivers');
   const detailYouMarker = document.getElementById('detail-you-marker');
   const detailSpinner   = document.getElementById('detail-spinner');
   const detailPlaceholder = document.getElementById('detail-placeholder');
@@ -934,6 +936,11 @@
     return `/api/rivers.png?ci0=${ci0}&ci1=${ci1}&cj0=${cj0}&cj1=${cj1}&_s=${seed}`;
   }
 
+  function detailRiversUrl() {
+    const { seed, detailCI: ci, detailCJ: cj, detailPanI: pi, detailPanJ: pj } = state;
+    return `/api/detail_rivers.png?ci=${ci}&cj=${cj}&detail_size=${DETAIL_SIZE}&pan_i=${pi}&pan_j=${pj}&_s=${seed}`;
+  }
+
   function updateRiversOverlay() {
     if (riversToggle.checked) {
       coarseRivers.src = riversUrl();
@@ -941,6 +948,14 @@
     } else {
       coarseRivers.style.display = 'none';
       coarseRivers.removeAttribute('src');
+    }
+    // The same toggle drives the detail-map overlay, but only once a detail tile is loaded.
+    if (riversToggle.checked && state.detailCI !== null) {
+      detailRivers.src = detailRiversUrl();
+      detailRivers.style.display = 'block';
+    } else {
+      detailRivers.style.display = 'none';
+      detailRivers.removeAttribute('src');
     }
   }
 
@@ -981,6 +996,7 @@
     detailInfo.textContent = `ci=${state.detailCI}, cj=${state.detailCJ} | pan=(${state.detailPanI},${state.detailPanJ})`;
     updateTileMarker();
     updateYouMarkers();
+    updateRiversOverlay();
   }
 
   async function loadDetailRaw() {
@@ -1022,6 +1038,7 @@
     statusBar.textContent = 'Error loading coarse map';
   };
   coarseRivers.onerror = () => { coarseRivers.style.display = 'none'; };
+  detailRivers.onerror = () => { detailRivers.style.display = 'none'; };
   detailImg.onload = () => {
     detailImg.classList.remove('loading');
     detailSpinner.classList.remove('active');
@@ -1278,6 +1295,8 @@
     state.detailPanI = state.detailPanJ = 0;
     state.detailRaw = null;
     detailImg.style.display = 'none';
+    detailRivers.style.display = 'none';
+    detailRivers.removeAttribute('src');
     detailPlaceholder.style.display = '';
     detailInfo.textContent = 'click coarse map to load';
     tileMarker.style.display = 'none';

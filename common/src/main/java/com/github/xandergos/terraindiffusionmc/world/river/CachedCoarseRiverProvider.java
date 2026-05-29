@@ -75,7 +75,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     /** Blocks of half-width added per sqrt(accumulation) — big rivers get wider. */
     private static final double WIDTH_PER_SQRT_FLOW = 0.8;
     /** Deepest carve below the water surface, at the channel centreline (tapers to 0 at the banks). */
-    private static final int MAX_CHANNEL_DEPTH_BLOCKS = 4;
+    private static final int MAX_CHANNEL_DEPTH_BLOCKS = 6;
     /** Blocks the carved dry bank extends beyond the water channel's half-width before terrain resumes. */
     private static final double BANK_TAPER_BLOCKS = 20.0;
     /** Bank climb per block away from the waterline (blocks of rise per horizontal block). Lower = gentler. */
@@ -211,10 +211,12 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             double over = s.distanceBlocks - halfWidth;
             bedY = waterSurfaceY + (int) Math.round(over * BANK_TAPER_SLOPE);
         }
-        // Never incise below sea level (base level): keeps the mouth flush and prevents sub-sea trenches.
-        if (bedY < seaLevelY) {
-            bedY = seaLevelY;
-        }
+        // The water SURFACE is floored at sea level (above), but the BED is deliberately NOT clamped
+        // there: the channel is allowed to sit a few blocks below the waterline so the river has real
+        // depth (3-6 blocks), even at the mouth where the surface is pinned to sea level. The bed can
+        // therefore reach waterSurfaceY - MAX_CHANNEL_DEPTH_BLOCKS (never deeper than ~6 below sea).
+        // This does NOT trench the sea: the ocean-biome gate above stops emission at the real ocean,
+        // so open water is never carved ("no Moses").
 
         return new RiverColumn(waterSurfaceY, bedY);
     }

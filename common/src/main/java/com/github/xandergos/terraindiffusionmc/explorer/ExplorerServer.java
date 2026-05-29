@@ -95,6 +95,7 @@ public final class ExplorerServer {
         server.createContext("/api/coarse_data.json", ExplorerServer::handleCoarseData);
         server.createContext("/api/coarse_stats", ExplorerServer::handleCoarseStats);
         server.createContext("/api/detail.png", ExplorerServer::handleDetailPng);
+        server.createContext("/api/detail_rivers.png", ExplorerServer::handleDetailRiversPng);
         server.createContext("/api/detail_raw", ExplorerServer::handleDetailRaw);
         // Single-thread executor matches Python's threaded=False
         server.setExecutor(Executors.newSingleThreadExecutor(r -> {
@@ -334,6 +335,67 @@ public final class ExplorerServer {
             ex.getResponseBody().write(png);
         } catch (Exception e) {
             LOG.error("rivers.png error", e);
+            sendError(ex, 400, e.getMessage());
+        } finally {
+            ex.close();
+        }
+    }
+
+    /**
+     * GET /api/detail_rivers.png — transparent overlay of the carved river channels for the detail
+     * window. Query params {@code ci, cj, detail_size, pan_i, pan_j} match {@code detail.png}, so the
+     * image covers the same native-block area and lines up when stretched over it. Rendered at a
+     * coarser stride than the detail map (one overlay pixel per few blocks) to stay snappy on the
+     * HTTP thread; rivers are several blocks wide so they still read clearly. Wet channel columns are
+     * tinted cyan; everything else (banks, land, ocean) is fully transparent. Faithful to what carves:
+     * it queries the very same {@link RiverProvider#sample} the world generator uses (ocean gate and
+     * all). Transparent when no routing-backed provider is installed.
+     */
+    private static void handleDetailRiversPng(HttpExchange ex) throws IOException {
+        if (!ex.getRequestMethod().equalsIgnoreCase("GET")) { send405(ex); return; }
+        try {
+            Map<String, String> q = parseQuery(ex.getRequestURI());
+            int ci         = getInt(q, "ci", 0);
+            int cj         = getInt(q, "cj", 0);
+            int detailSize = getInt(q, "detail_size", 1024);
+            int panI       = getInt(q, "pan_i", 0);
+            int panJ       = getInt(q, "pan_j", 0);
+
+            int centerI = ci * 256 + panI;
+            int centerJ = cj * 256 + panJ;
+            int half    = detailSize / 2;
+
+            final int stride = 2;                       // one overlay pixel per `stride` blocks
+            int H = Math.max(1, detailSize / stride);
+            int W = Math.max(1, detailSize / stride);
+            float[][] rgba = new float[4][H * W];       // all-zero ⇒ fully transparent by default
+
+            RiverProvider provider = Rivers.provider();
+            if (provider instanceof CachedCoarseRiverProvider) {
+                for (int r = 0; r < H; r++) {
+                    int blockZ = centerI - half + r * stride; // row = native i = Z
+                    for (int c = 0; c < W; c++) {
+                        int blockX = centerJ - half + c * stride; // col = native j = X
+                        RiverProvider.RiverColumn col = provider.sample(blockX, blockZ);
+                        if (col == null || col.bedY > col.waterSurfaceY) {
+                            continue; // null = no river / ocean; bed above surface = dry bank
+                        }
+                        int idx = r * W + c;
+                        rgba[0][idx] = 0.20f;
+                        rgba[1][idx] = 0.85f;
+                        rgba[2][idx] = 0.98f;
+                        rgba[3][idx] = 0.80f; // mostly opaque so the channel reads over the relief
+                    }
+                }
+            }
+
+            byte[] png = toPng(rgba, H, W);
+            ex.getResponseHeaders().set("Content-Type", "image/png");
+            ex.getResponseHeaders().set("Cache-Control", "no-store, max-age=0");
+            ex.sendResponseHeaders(200, png.length);
+            ex.getResponseBody().write(png);
+        } catch (Exception e) {
+            LOG.error("detail_rivers.png error", e);
             sendError(ex, 400, e.getMessage());
         } finally {
             ex.close();
