@@ -61,8 +61,12 @@ public final class RiverRouting {
     private static final float OCEAN_DIST_UNKNOWN = -1f;
 
     // --- Meander (winding centreline) ---
-    /** Peak lateral swing of the centreline away from the straight node-to-node line, in blocks. */
-    private static final double MEANDER_MAX_BLOCKS = 64.0;
+    /**
+     * Peak lateral swing of the centreline away from the straight node-to-node line, in blocks. The
+     * displacement is now applied once per NODE (not per sub-step) and the curve is a smooth Hermite
+     * through those displaced nodes, so this is a long, gentle swing rather than a high-frequency wiggle.
+     */
+    private static final double MEANDER_MAX_BLOCKS = 80.0;
     /**
      * Flow-distance to the sea (blocks) at/above which meander reaches FULL amplitude. It tapers
      * smoothly to straight (0) at the coast, so rivers wind most at their high headwaters and
@@ -74,6 +78,15 @@ public final class RiverRouting {
     private static final double MEANDER_K2 = 2.0 * Math.PI / 213.0;
     private static final double MEANDER_K3 = 2.0 * Math.PI / 149.0;
     private static final double MEANDER_K4 = 2.0 * Math.PI / 167.0;
+    /**
+     * Catmull-Rom tangent scale for the smooth centreline (1.0 = classic Catmull-Rom). Lower softens
+     * curvature and any overshoot; higher exaggerates the snake. The centreline is a cubic Hermite
+     * through the meander-displaced nodes, so a smaller node spacing already means smooth, low-frequency
+     * curves rather than the old per-segment wiggle.
+     */
+    private static final double CURVE_TENSION = 1.0;
+    /** Sub-segments one node-to-node edge's smooth centreline is tessellated into for point projection. */
+    private static final int SPLINE_STEPS = 24;
 
     private final int rows;
     private final int cols;
@@ -84,6 +97,7 @@ public final class RiverRouting {
 
     private final float[] elevation;   // metres, row-major [r*cols + c]
     private final int[] down;          // downstream cell index, or -1 (sink/ocean)
+    private final int[] up;            // primary upstream cell index (max-accum inflow), or -1
     private final float[] accum;       // drainage accumulation (cells)
     private final float[] distToOcean; // flow-distance to the sea in blocks, or OCEAN_DIST_UNKNOWN
 
@@ -127,11 +141,13 @@ public final class RiverRouting {
         this.waterBelowTerrain = waterBelowTerrain;
 
         this.down = new int[rows * cols];
+        this.up = new int[rows * cols];
         this.accum = new float[rows * cols];
         this.distToOcean = new float[rows * cols];
         fillDepressions();
         computeFlowDirections();
         computeAccumulation();
+        computeUpstream();
         computeOceanDistance();
     }
 
@@ -233,6 +249,24 @@ public final class RiverRouting {
     }
 
     /**
+     * Pick, for every cell, the single inflow neighbour with the greatest drainage as its "upstream"
+     * node. This gives each river node a stable up/down pair, so the smooth centreline
+     * ({@link #projectToSplineEdge}) can use a CONSISTENT per-node tangent and stay C1-continuous — the
+     * curve flows through each node with matching position and slope from both sides, instead of the old
+     * per-segment meander that kinked (and visibly overlapped/under-shot) at every node.
+     */
+    private void computeUpstream() {
+        java.util.Arrays.fill(up, -1);
+        for (int i = 0; i < down.length; i++) {
+            int d = down[i];
+            if (d < 0) continue;
+            if (up[d] < 0 || accum[i] > accum[up[d]]) {
+                up[d] = i;
+            }
+        }
+    }
+
+    /**
      * Flow-distance (in blocks) from each cell down to the sea, following the D8 network. Sea cells
      * are 0; a land cell is its downstream cell's distance plus the step length. Cells whose entire
      * downstream path leaves the region without reaching the sea stay {@link #OCEAN_DIST_UNKNOWN}
@@ -317,16 +351,8 @@ public final class RiverRouting {
                     continue;
                 }
                 int d = down[i];
-                int dr = d / cols;
-                int dc = d % cols;
 
-                double ax = nodeWorldX(r, c);
-                double az = nodeWorldZ(r, c);
-                double bx = nodeWorldX(dr, dc);
-                double bz = nodeWorldZ(dr, dc);
-
-                double[] proj = projectToMeanderedSegment(worldX, worldZ, ax, az, bx, bz,
-                        distToOcean[i], distToOcean[d]);
+                double[] proj = projectToSplineEdge(worldX, worldZ, i, d);
                 double dist = proj[0];
                 double t = proj[1];
 
@@ -392,55 +418,102 @@ public final class RiverRouting {
     }
 
     /**
-     * Project a column onto the MEANDERED centreline of a segment a-&gt;b. The straight node-to-node
-     * line is displaced sideways by {@link #meanderNoise} (amplitude tapering to 0 near the sea via
-     * the endpoints' flow-distance), subdivided into a short polyline, and the column is projected
-     * onto the nearest sub-segment.
-     *
-     * @return {distance-in-blocks, t} where t in [0,1] is the position ALONG THE ORIGINAL straight
-     *         segment, so the caller's elevation / ocean-distance lerps stay monotonic downstream
-     *         (the lateral meander never changes a column's downstream elevation, only its sideways
-     *         position) and the river still always flows downhill to the sea.
+     * World position of node {@code n}, displaced sideways by the meander field. The displacement is
+     * perpendicular to the node's flow direction (from its up-node to its down-node) and tapers to 0
+     * near the sea (via the node's flow-distance), so rivers wind most at their high headwaters and
+     * straighten toward the coast. Because the result is a pure function of the grid + seed, two edges
+     * sharing this node evaluate it identically — the centreline never splits or overlaps at a node.
      */
-    private double[] projectToMeanderedSegment(double px, double pz,
-                                               double ax, double az, double bx, double bz,
-                                               double diOcean, double ddOcean) {
-        double vx = bx - ax;
-        double vz = bz - az;
-        double len = Math.sqrt(vx * vx + vz * vz);
-        if (len <= 1e-6) {
-            return projectToSegment(px, pz, ax, az, bx, bz);
+    private void dispNode(int n, double[] out) {
+        int r = n / cols, c = n % cols;
+        double bx = nodeWorldX(r, c);
+        double bz = nodeWorldZ(r, c);
+        int d = down[n];
+        int u = up[n];
+        double dnx, dnz, upx, upz;
+        if (d >= 0) { dnx = nodeWorldX(d / cols, d % cols); dnz = nodeWorldZ(d / cols, d % cols); }
+        else { dnx = bx; dnz = bz; }
+        if (u >= 0) { upx = nodeWorldX(u / cols, u % cols); upz = nodeWorldZ(u / cols, u % cols); }
+        else { upx = 2.0 * bx - dnx; upz = 2.0 * bz - dnz; } // reflect a missing source so the end still has a direction
+        double tx = dnx - upx, tz = dnz - upz;
+        double tl = Math.sqrt(tx * tx + tz * tz);
+        if (tl > 1e-9) {
+            double nx = -tz / tl, nz = tx / tl; // left-hand normal to the flow direction
+            double d2s = (distToOcean[n] < 0f) ? MEANDER_FULL_DIST_BLOCKS : distToOcean[n];
+            double amp = MEANDER_MAX_BLOCKS * smoothstep(0.0, MEANDER_FULL_DIST_BLOCKS, d2s);
+            double off = amp * meanderNoise(bx, bz);
+            out[0] = bx + nx * off;
+            out[1] = bz + nz * off;
+        } else {
+            out[0] = bx;
+            out[1] = bz;
         }
-        double ux = vx / len, uz = vz / len; // unit along flow
-        double perpx = -uz, perpz = ux;      // left-hand perpendicular
-        int steps = (int) Math.round(len / 64.0);
-        if (steps < 6) steps = 6;
-        if (steps > 16) steps = 16;
+    }
+
+    /**
+     * Per-node Catmull-Rom tangent over the DISPLACED nodes: {@code 0.5 * tension * (disp(down) -
+     * disp(up))}. Computed from the node's fixed up/down pair, so a node shared by two edges yields the
+     * SAME tangent in both — the cubic Hermite segments meet with matching slope (C1), which is what
+     * turns the old jagged node-to-node bends into a single smooth curve.
+     */
+    private void tangentAt(int n, double[] out) {
+        double[] dn = new double[2];
+        double[] upn = new double[2];
+        int d = down[n];
+        int u = up[n];
+        if (d >= 0) dispNode(d, dn); else dispNode(n, dn);
+        if (u >= 0) {
+            dispNode(u, upn);
+        } else {
+            double[] self = new double[2];
+            dispNode(n, self);
+            upn[0] = 2.0 * self[0] - dn[0]; // reflect missing source -> natural end tangent
+            upn[1] = 2.0 * self[1] - dn[1];
+        }
+        out[0] = 0.5 * CURVE_TENSION * (dn[0] - upn[0]);
+        out[1] = 0.5 * CURVE_TENSION * (dn[1] - upn[1]);
+    }
+
+    /**
+     * Project a world column onto the SMOOTH centreline of node edge {@code i -> d}: a cubic Hermite
+     * (Catmull-Rom) through the meander-displaced nodes, using the consistent per-node tangents from
+     * {@link #tangentAt}. The curve flows through both endpoints with matching slope, so consecutive
+     * edges join seamlessly — no kinks, no overlapping/under-shooting "line-tool" artefacts, just a
+     * curve. It is tessellated into {@link #SPLINE_STEPS} sub-segments and the column projected onto
+     * the nearest one.
+     *
+     * @return {distance-in-blocks, t} with t in [0,1] the position ALONG edge i-&gt;d, so the caller's
+     *         elevation / ocean-distance lerps stay monotonic downstream (lateral curving never changes
+     *         a column's downstream elevation, only its sideways position) and the river always reaches
+     *         the sea downhill.
+     */
+    private double[] projectToSplineEdge(double px, double pz, int i, int d) {
+        double[] p1 = new double[2], p2 = new double[2], m1 = new double[2], m2 = new double[2];
+        dispNode(i, p1);
+        dispNode(d, p2);
+        tangentAt(i, m1);
+        tangentAt(d, m2);
 
         double bestDist = Double.MAX_VALUE;
         double bestT = 0.0;
-        double prevX = 0.0, prevZ = 0.0, prevT = 0.0;
-        for (int k = 0; k <= steps; k++) {
-            double t = (double) k / steps;
-            double cxBase = ax + vx * t;
-            double czBase = az + vz * t;
-            double d2s = (diOcean < 0.0 || ddOcean < 0.0)
-                    ? MEANDER_FULL_DIST_BLOCKS // unknown distance-to-sea: treat as far inland -> full wind
-                    : lerp(diOcean, ddOcean, t);
-            double amp = MEANDER_MAX_BLOCKS * smoothstep(0.0, MEANDER_FULL_DIST_BLOCKS, d2s);
-            double off = amp * meanderNoise(cxBase, czBase);
-            double cx = cxBase + perpx * off;
-            double cz = czBase + perpz * off;
-            if (k > 0) {
-                double[] sub = projectToSegment(px, pz, prevX, prevZ, cx, cz);
-                if (sub[0] < bestDist) {
-                    bestDist = sub[0];
-                    bestT = lerp(prevT, t, sub[1]);
-                }
+        double prevX = p1[0], prevZ = p1[1];
+        for (int k = 1; k <= SPLINE_STEPS; k++) {
+            double t = (double) k / SPLINE_STEPS;
+            double t2 = t * t, t3 = t2 * t;
+            double h00 = 2 * t3 - 3 * t2 + 1;
+            double h10 = t3 - 2 * t2 + t;
+            double h01 = -2 * t3 + 3 * t2;
+            double h11 = t3 - t2;
+            double cx = h00 * p1[0] + h10 * m1[0] + h01 * p2[0] + h11 * m2[0];
+            double cz = h00 * p1[1] + h10 * m1[1] + h01 * p2[1] + h11 * m2[1];
+            double[] sub = projectToSegment(px, pz, prevX, prevZ, cx, cz);
+            if (sub[0] < bestDist) {
+                bestDist = sub[0];
+                double tPrev = (double) (k - 1) / SPLINE_STEPS;
+                bestT = lerp(tPrev, t, sub[1]);
             }
             prevX = cx;
             prevZ = cz;
-            prevT = t;
         }
         return new double[] { bestDist, bestT };
     }
