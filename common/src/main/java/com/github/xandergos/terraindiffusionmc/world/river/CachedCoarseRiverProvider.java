@@ -256,16 +256,26 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private final ConcurrentHashMap<Long, FutureTask<RiverRouting>> regions = new ConcurrentHashMap<>();
 
     /**
-     * One-entry per-thread column cache. The carving density function queries the same (x, z) at
-     * every y in a column, so without this each column would re-run the routing query dozens of
-     * times. {@link RiverColumn} is immutable, so sharing the instance across the column is safe.
+     * Per-thread direct-mapped column cache. River geometry at a column is queried many times over
+     * during generation: the carve density function hits every Y in the column, and then the fluid
+     * picker and the post-gen foundation pass each re-query every column. {@link #computeColumn} is the
+     * expensive part -- a Catmull-Rom spline projection against every nearby river edge, plus a
+     * box-average of the fine heightmap -- so recomputing it once per pass was the bulk of the "terrain
+     * near rivers generates slowly" cost. The OLD cache held a single entry, which only collapsed the
+     * per-Y repeats within one column; each later pass then recomputed all 256 columns from scratch.
+     * This small direct-mapped table (keyed by the packed (x,z)) holds several chunks' worth of columns,
+     * so those later passes hit it instead. {@link RiverColumn} is immutable and {@link #computeColumn}
+     * is a pure, deterministic function of (x,z), so a cached value is always valid -- a slot collision
+     * just forces a recompute that yields the identical result, never a wrong one.
      */
-    private static final class ColumnCacheEntry {
-        long key = Long.MIN_VALUE;
-        boolean valid;
-        RiverColumn value;
+    private static final class ColumnCache {
+        static final int BITS = 14;            // 16384 slots (~0.25 MB/thread) -- many chunks of columns
+        static final int SIZE = 1 << BITS;
+        final long[] keys = new long[SIZE];
+        final boolean[] present = new boolean[SIZE];
+        final RiverColumn[] vals = new RiverColumn[SIZE];
     }
-    private final ThreadLocal<ColumnCacheEntry> columnCache = ThreadLocal.withInitial(ColumnCacheEntry::new);
+    private final ThreadLocal<ColumnCache> columnCache = ThreadLocal.withInitial(ColumnCache::new);
 
     public CachedCoarseRiverProvider(long seed, int scale) {
         this.seed = seed;
@@ -277,14 +287,15 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     @Override
     public RiverColumn sample(int blockX, int blockZ) {
         long key = (((long) blockX) << 32) | (blockZ & 0xffffffffL);
-        ColumnCacheEntry cc = columnCache.get();
-        if (cc.valid && cc.key == key) {
-            return cc.value;
+        ColumnCache cc = columnCache.get();
+        int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> (64 - ColumnCache.BITS));
+        if (cc.present[slot] && cc.keys[slot] == key) {
+            return cc.vals[slot];
         }
         RiverColumn result = computeColumn(blockX, blockZ);
-        cc.key = key;
-        cc.value = result;
-        cc.valid = true;
+        cc.keys[slot] = key;
+        cc.vals[slot] = result;
+        cc.present[slot] = true;
         return result;
     }
 
@@ -323,13 +334,19 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 - WATER_INSET_BLOCKS;
         int seaLevelY = HeightConverter.convertToMinecraftHeight((short) 0, scale);
 
+        // Fetch the fine heightmap tile ONCE for this column and reuse it for the ocean gate and both
+        // surface-datum box-averages below -- they all read the same tile, so this saves two redundant
+        // tile lookups + window-bounds calcs per river-near column. Columns far from any channel already
+        // returned at the bankOuter cull above, so this only runs where a river is actually near.
+        FineTile fineTile = fetchFineTile(blockX, blockZ);
+
         // Stop only at the ACTUAL ocean. A flat coast often drops to sea level a fair way before the
         // real sea begins, so gating on "fine terrain <= sea level" stranded the channel on a dry
         // sand flat short of the water. Instead gate on the ocean BIOME (the same data the fluid
         // picker reads): keep producing river water (floored at sea level, below) right across the
         // coastal flat until we reach a real ocean column, where the vanilla ocean fill takes over.
         // The channel thus runs flush into the sea -- no dry gap, no inland wall, no sub-sea trench.
-        if (isOceanColumn(blockX, blockZ)) {
+        if (fineTile != null && isOceanColumn(fineTile, blockX, blockZ)) {
             return null;
         }
 
@@ -354,7 +371,9 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // NOT stamped onto the water -- and seat it RIVER_INCISION_BLOCKS below local grade so the
         // channel always sits IN the ground, contained by a small bank, instead of spilling. This only
         // ever LOWERS the surface (a min), so the descent to the sea stays downhill and no river is lifted.
-        int fineSurfaceY = sampleFineSurfaceY(blockX, blockZ);
+        int fineSurfaceY = (fineTile != null)
+                ? sampleFineSurfaceY(fineTile, blockX, blockZ, FINE_SMOOTH_RADIUS)
+                : UNKNOWN_SURFACE_Y;
         if (fineSurfaceY != UNKNOWN_SURFACE_Y) {
             int seatedY = fineSurfaceY - RIVER_INCISION_BLOCKS;
             if (seatedY < waterSurfaceY) {
@@ -490,7 +509,9 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             //     back to the natural terrain -- the river sits IN the land with a small bank instead of on a
             //     built-up platform.
             // (Walls taller than TUNNEL_ROOF_THRESHOLD never reach here -- those bore a cave instead.)
-            int localSurfaceY = sampleFineSurfaceY(blockX, blockZ, LOCAL_SURFACE_RADIUS);
+            int localSurfaceY = (fineTile != null)
+                    ? sampleFineSurfaceY(fineTile, blockX, blockZ, LOCAL_SURFACE_RADIUS)
+                    : UNKNOWN_SURFACE_Y;
             int targetTopY = (localSurfaceY != UNKNOWN_SURFACE_Y)
                     ? localSurfaceY : waterSurfaceY + BANK_DEFAULT_WALL;
             double over = s.distanceBlocks - effHalfWidth;
@@ -527,14 +548,27 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     }
 
     /**
-     * Whether a column is real ocean (sea), read from the SAME biome data the fluid picker uses.
-     * The river stops emitting here so it hands off to the vanilla ocean fill exactly at the sea
-     * instead of drying up on the coastal flat short of the water. Biome/heightmap tiles are cached
-     * by {@link LocalTerrainProvider} (the fluid picker already fetches them for every column), so
-     * for terrain the world is generating this is a cheap lookup. Returns {@code false} if the data
-     * is not ready — the river then keeps flowing rather than blocking worldgen on the probe.
+     * The fine heightmap tile covering a column, plus its block-space origin -- fetched once per column
+     * (see {@link #fetchFineTile}) and shared by the ocean gate and the surface-datum box-averages, so a
+     * river-near column probes the tile cache once instead of three times.
      */
-    private boolean isOceanColumn(int blockX, int blockZ) {
+    private static final class FineTile {
+        final LocalTerrainProvider.HeightmapData data;
+        final int blockStartX;
+        final int blockStartZ;
+        FineTile(LocalTerrainProvider.HeightmapData data, int blockStartX, int blockStartZ) {
+            this.data = data;
+            this.blockStartX = blockStartX;
+            this.blockStartZ = blockStartZ;
+        }
+    }
+
+    /**
+     * Fetch the tile-cached fine heightmap covering {@code (blockX, blockZ)} (the SAME tile the fluid
+     * picker uses), or {@code null} if it isn't ready yet. One fetch per river-near column; the result
+     * feeds {@link #isOceanColumn} and both {@link #sampleFineSurfaceY} radii below.
+     */
+    private FineTile fetchFineTile(int blockX, int blockZ) {
         try {
             int tileSize = TerrainDiffusionConfig.tileSize();
             int tileShift = Integer.numberOfTrailingZeros(tileSize);
@@ -544,11 +578,29 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             int blockEndZ = blockStartZ + tileSize;
             LocalTerrainProvider.HeightmapData data = LocalTerrainProvider.getInstance()
                     .fetchHeightmap(blockStartZ, blockStartX, blockEndZ, blockEndX);
-            if (data == null || data.biomeIds == null) {
+            if (data == null) {
+                return null;
+            }
+            return new FineTile(data, blockStartX, blockStartZ);
+        } catch (Exception e) {
+            return null; // never block worldgen on a probe failure
+        }
+    }
+
+    /**
+     * Whether a column is real ocean (sea), read from the SAME biome data the fluid picker uses, off the
+     * already-fetched {@link FineTile}. The river stops emitting here so it hands off to the vanilla ocean
+     * fill exactly at the sea instead of drying up on the coastal flat short of the water. Returns
+     * {@code false} on any missing data, so the river keeps flowing rather than blocking on the probe.
+     */
+    private boolean isOceanColumn(FineTile tile, int blockX, int blockZ) {
+        try {
+            LocalTerrainProvider.HeightmapData data = tile.data;
+            if (data.biomeIds == null) {
                 return false;
             }
-            int lx = Math.max(0, Math.min(data.width - 1, blockX - blockStartX));
-            int lz = Math.max(0, Math.min(data.height - 1, blockZ - blockStartZ));
+            int lx = Math.max(0, Math.min(data.width - 1, blockX - tile.blockStartX));
+            int lz = Math.max(0, Math.min(data.height - 1, blockZ - tile.blockStartZ));
             return isOceanBiome(data.biomeIds[lz][lx]);
         } catch (Exception e) {
             return false; // never block worldgen on a probe failure
@@ -571,28 +623,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * real ground. The whole window comes from the one already-fetched tile (it only clamps at the
      * tile edge), so there is no extra fetch -- just cheap arithmetic over a strip the river is near.</p>
      */
-    private int sampleFineSurfaceY(int blockX, int blockZ) {
-        return sampleFineSurfaceY(blockX, blockZ, FINE_SMOOTH_RADIUS);
-    }
-
-    /** As {@link #sampleFineSurfaceY(int, int)} but with an explicit box-average radius: the wide
-     *  {@link #FINE_SMOOTH_RADIUS} keeps the water datum smooth, while a small {@link #LOCAL_SURFACE_RADIUS}
-     *  follows the real local ground for bank shaping (so a downhill bank descends instead of perching). */
-    private int sampleFineSurfaceY(int blockX, int blockZ, int radius) {
+    private int sampleFineSurfaceY(FineTile tile, int blockX, int blockZ, int radius) {
         try {
-            int tileSize = TerrainDiffusionConfig.tileSize();
-            int tileShift = Integer.numberOfTrailingZeros(tileSize);
-            int blockStartX = (blockX >> tileShift) << tileShift;
-            int blockStartZ = (blockZ >> tileShift) << tileShift;
-            int blockEndX = blockStartX + tileSize;
-            int blockEndZ = blockStartZ + tileSize;
-            LocalTerrainProvider.HeightmapData data = LocalTerrainProvider.getInstance()
-                    .fetchHeightmap(blockStartZ, blockStartX, blockEndZ, blockEndX);
-            if (data == null || data.heightmap == null) {
+            LocalTerrainProvider.HeightmapData data = tile.data;
+            if (data.heightmap == null) {
                 return UNKNOWN_SURFACE_Y;
             }
-            int cx = blockX - blockStartX;
-            int cz = blockZ - blockStartZ;
+            int cx = blockX - tile.blockStartX;
+            int cz = blockZ - tile.blockStartZ;
             int lx0 = Math.max(0, cx - radius);
             int lx1 = Math.min(data.width - 1, cx + radius);
             int lz0 = Math.max(0, cz - radius);
