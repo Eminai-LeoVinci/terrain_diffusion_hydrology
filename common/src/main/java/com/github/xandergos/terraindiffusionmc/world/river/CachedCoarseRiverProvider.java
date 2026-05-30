@@ -432,7 +432,24 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // solid. Columns outside the bore return null -> solid mountain rock.
         int roofHeight = (fineSurfaceY != UNKNOWN_SURFACE_Y) ? (fineSurfaceY - waterSurfaceY) : 0;
         if (roofHeight > TUNNEL_ROOF_THRESHOLD) {
-            double over = roofHeight - TUNNEL_ROOF_THRESHOLD;
+            // Decide tunnel-vs-open by the roof over the river's CENTRELINE, not this column. A tall bank
+            // BESIDE an open river has a high per-column roof but a low centreline roof; keying off the
+            // column misread such banks as "mountain" and left them as vertical plugs / steep dome walls
+            // (user: "the flat raised walls on the side"). Keying off the centreline lets an open river
+            // feather ALL its banks (the open-cut apron below) and reserves the bore/dome for where the
+            // CHANNEL itself runs under high terrain. Sample the centreline point's OWN tile (cheap,
+            // tile-cached) so a far centreline isn't mis-read by clamping to this column's tile.
+            int centreRoof = roofHeight;
+            FineTile centreTile = fetchFineTile((int) Math.round(s.nearestX), (int) Math.round(s.nearestZ));
+            if (centreTile != null) {
+                int centreSurfaceY = sampleFineSurfaceY(centreTile,
+                        (int) Math.round(s.nearestX), (int) Math.round(s.nearestZ), LOCAL_SURFACE_RADIUS);
+                if (centreSurfaceY != UNKNOWN_SURFACE_Y) {
+                    centreRoof = centreSurfaceY - waterSurfaceY;
+                }
+            }
+            if (centreRoof > TUNNEL_ROOF_THRESHOLD) {
+            double over = centreRoof - TUNNEL_ROOF_THRESHOLD;
             double entranceFlare = TUNNEL_ENTRANCE_EXTRA * Math.exp(-over / TUNNEL_ENTRANCE_DECAY);
             double tunnelHalf = Math.min(TUNNEL_MAX_HALF_WIDTH,
                     TUNNEL_BASE_HALF_WIDTH + TUNNEL_WIDEN_PER_ROOF * over + entranceFlare);
@@ -488,6 +505,9 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                     + Math.pow(frac, CAVE_WALL_EXP) * (MAX_CHANNEL_DEPTH_BLOCKS + wallRise);
             int caveBedY = waterSurfaceY + (int) Math.round(bowl);
             return new RiverColumn(waterSurfaceY, caveBedY, ceilY);
+            }
+            // Open river with a tall bank beside it (centre roof <= threshold): fall through to the open-cut
+            // apron below, so the bank feathers into a slope instead of being left as a vertical wall.
         }
 
         // MOUTH FLARE: approaching the sea, widen the channel and pull the bed UP toward sea level, so

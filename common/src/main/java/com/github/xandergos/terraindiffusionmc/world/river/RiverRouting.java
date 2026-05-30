@@ -37,10 +37,15 @@ public final class RiverRouting {
         public final double flowStrength;
         /** Flow-distance to the sea in blocks (drives the mouth drawdown); negative if unknown. */
         public final double oceanDistanceBlocks;
+        /** World X of the nearest point ON the river centreline (lets the caller sample the centreline's
+         *  own terrain -- e.g. to decide whether the CHANNEL, not just this column, runs under a mountain). */
+        public final double nearestX;
+        /** World Z of the nearest point ON the river centreline. */
+        public final double nearestZ;
 
         Sample(boolean inChannel, double waterSurfaceMeters, double bedMeters,
                double distanceBlocks, double halfWidthBlocks, double flowStrength,
-               double oceanDistanceBlocks) {
+               double oceanDistanceBlocks, double nearestX, double nearestZ) {
             this.inChannel = inChannel;
             this.waterSurfaceMeters = waterSurfaceMeters;
             this.bedMeters = bedMeters;
@@ -48,9 +53,11 @@ public final class RiverRouting {
             this.halfWidthBlocks = halfWidthBlocks;
             this.flowStrength = flowStrength;
             this.oceanDistanceBlocks = oceanDistanceBlocks;
+            this.nearestX = nearestX;
+            this.nearestZ = nearestZ;
         }
 
-        static final Sample NONE = new Sample(false, 0, 0, Double.MAX_VALUE, 0, 0, -1);
+        static final Sample NONE = new Sample(false, 0, 0, Double.MAX_VALUE, 0, 0, -1, 0, 0);
     }
 
     // 8-neighbour offsets (E, NE, N, NW, W, SW, S, SE).
@@ -365,7 +372,8 @@ public final class RiverRouting {
                     double di = distToOcean[i];
                     double dd = distToOcean[d];
                     double oceanDist = (di < 0f || dd < 0f) ? -1.0 : lerp(di, dd, t);
-                    best = new Sample(dist <= halfWidth, water, bed, dist, halfWidth, flow, oceanDist);
+                    best = new Sample(dist <= halfWidth, water, bed, dist, halfWidth, flow, oceanDist,
+                            proj[2], proj[3]);
                 }
             }
         }
@@ -496,6 +504,7 @@ public final class RiverRouting {
 
         double bestDist = Double.MAX_VALUE;
         double bestT = 0.0;
+        double bestX = p1[0], bestZ = p1[1];
         double prevX = p1[0], prevZ = p1[1];
         for (int k = 1; k <= SPLINE_STEPS; k++) {
             double t = (double) k / SPLINE_STEPS;
@@ -511,11 +520,13 @@ public final class RiverRouting {
                 bestDist = sub[0];
                 double tPrev = (double) (k - 1) / SPLINE_STEPS;
                 bestT = lerp(tPrev, t, sub[1]);
+                bestX = prevX + sub[1] * (cx - prevX);
+                bestZ = prevZ + sub[1] * (cz - prevZ);
             }
             prevX = cx;
             prevZ = cz;
         }
-        return new double[] { bestDist, bestT };
+        return new double[] { bestDist, bestT, bestX, bestZ };
     }
 
     // --- Introspection helpers (used by the offline self-test) ---
