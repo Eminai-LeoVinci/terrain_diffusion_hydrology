@@ -141,6 +141,20 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     /** Height the dry rim sits above the water surface, in blocks (keeps the rim out of the water). */
     private static final int TUNNEL_RIM_RISE = 3;
     /**
+     * Peak amplitude (blocks) of the per-column river-cave ceiling bump. The flat carve ceiling is
+     * displaced up/down by a small noise field so the cavern roof reads pointy/round/tall instead of a
+     * machined plane. Raise for a rougher, more dramatic roof; lower for a calmer one.
+     */
+    private static final double CEIL_BUMP_BLOCKS = 4.0;
+    /**
+     * Minimum rock left above the (bumpy) river-cave ceiling, in blocks. The bump shapes the underside
+     * but never thins the roof to a hole -- no skylights this round -- so the ceiling is clamped to at
+     * least this far below the fine surface.
+     */
+    private static final int CEIL_MIN_ROOF = 3;
+    /** Minimum air headroom kept above the water surface in a river cave, even where the ceiling dips. */
+    private static final int CEIL_MIN_HEADROOM = 3;
+    /**
      * Mouth drawdown. Near the coast the water surface is capped to at most this many blocks above
      * sea level per block of flow-distance from the sea, so a river ramps down to sea level at its
      * mouth instead of perching above the ocean or striding across a gulf (the coarse map
@@ -156,10 +170,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * rivers on coastal flats (the round-8 regression).
      */
     private static final int GULF_STOP_MARGIN = 3;
-    /** Flow-distance to the sea (blocks) over which the mouth flares open (widens + shallows) into a delta. */
-    private static final double MOUTH_FLARE_DIST = 64.0;
-    /** Peak extra channel width at the very shore, as a fraction of the normal half-width (1.5 = +150%). */
-    private static final double MOUTH_FLARE_WIDEN = 1.5;
+    /**
+     * Flow-distance to the sea (blocks) over which the mouth flares open (widens + shallows) into a
+     * broad delta -- the wide ocean opening from the reference (Valley) shots. Larger = the river starts
+     * fanning out further inland, so the mouth reads as a real estuary rather than a pipe meeting the sea.
+     */
+    private static final double MOUTH_FLARE_DIST = 112.0;
+    /** Peak extra channel width at the very shore, as a fraction of the normal half-width (3.0 = +300%). */
+    private static final double MOUTH_FLARE_WIDEN = 3.0;
     /** Peak fraction of channel depth removed at the very shore (1.0 = bed lifts fully to sea level). */
     private static final double MOUTH_FLARE_SHALLOW = 1.0;
 
@@ -230,7 +248,9 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         }
         // Carve the water channel (within the half-width) plus a tapered dry bank just outside it,
         // so the river edge slopes into the terrain instead of being cut as a vertical wall.
-        double bankOuter = halfWidth + BANK_TAPER_MAX_BLOCKS + BANK_EDGE_VARIATION;
+        // Generous early-out boundary: include the mouth flare so a widened delta near the coast is
+        // never clipped by this cull (it only skips columns far outside any possible channel + bank).
+        double bankOuter = halfWidth * (1.0 + MOUTH_FLARE_WIDEN) + BANK_TAPER_MAX_BLOCKS + BANK_EDGE_VARIATION;
         if (s.distanceBlocks > bankOuter) {
             return null;
         }
@@ -312,7 +332,13 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             }
             int clearance = (int) Math.round(Math.min((double) TUNNEL_MAX_CLEARANCE,
                     TUNNEL_BASE_CLEARANCE + TUNNEL_CLEARANCE_PER_ROOF * over));
-            int ceilY = waterSurfaceY + clearance;
+            // Shape the roof: displace the otherwise-flat ceiling per column (pointy/round/tall), but
+            // keep at least CEIL_MIN_ROOF of rock above it (no skylights yet) and CEIL_MIN_HEADROOM of
+            // air above the water. fineSurfaceY is known here (roofHeight > threshold implies it).
+            int ceilY = waterSurfaceY + clearance + ceilingBump(blockX, blockZ);
+            int maxCeilY = fineSurfaceY - CEIL_MIN_ROOF;
+            if (ceilY > maxCeilY) ceilY = maxCeilY;
+            if (ceilY < waterSurfaceY + CEIL_MIN_HEADROOM) ceilY = waterSurfaceY + CEIL_MIN_HEADROOM;
             double waterHalf = Math.max(halfWidth, tunnelHalf - TUNNEL_LEDGE_BLOCKS);
             int caveBedY;
             if (s.distanceBlocks <= waterHalf) {
@@ -332,7 +358,8 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // downstream in-region) leaves flare 0, so only real coastal mouths open up.
         double flare = 0.0;
         if (s.oceanDistanceBlocks >= 0.0 && s.oceanDistanceBlocks < MOUTH_FLARE_DIST) {
-            flare = 1.0 - s.oceanDistanceBlocks / MOUTH_FLARE_DIST;
+            double f = 1.0 - s.oceanDistanceBlocks / MOUTH_FLARE_DIST; // 0 inland -> 1 at the shore
+            flare = f * f * (3.0 - 2.0 * f); // smoothstep: gentle inland, opening fast near the shore (trumpet)
         }
         double effHalfWidth = halfWidth * (1.0 + MOUTH_FLARE_WIDEN * flare);
         int effDepth = (int) Math.round(MAX_CHANNEL_DEPTH_BLOCKS * (1.0 - MOUTH_FLARE_SHALLOW * flare));
@@ -467,6 +494,18 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         if (m < -1.0) m = -1.0;
         if (m > 1.0) m = 1.0;
         return m;
+    }
+
+    /**
+     * Per-column river-cave ceiling displacement, in blocks. A small mixed-wavelength noise field,
+     * biased slightly upward so the roof is mostly domed pockets with the occasional downward point --
+     * shaping the otherwise-flat carve ceiling pointy/round/tall. The caller clamps the result so the
+     * roof never thins to a hole.
+     */
+    private static int ceilingBump(int x, int z) {
+        double n = 0.6 * Math.sin(x * 0.50 + z * 0.37)
+                 + 0.4 * Math.sin(x * 0.23 - z * 0.61); // ~[-1, 1], short mixed wavelengths
+        return (int) Math.round(n * CEIL_BUMP_BLOCKS + 1.5);
     }
 
     /** The ocean (sea) biomes. Rivers/coasts are deliberately excluded so the channel runs to the real sea. */
