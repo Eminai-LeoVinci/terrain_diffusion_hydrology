@@ -148,6 +148,20 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * inland (pulls more of a coastal crossing down to the sea); higher = shorter, steeper ramp.
      */
     private static final double OCEAN_RAMP_RISE_PER_BLOCK = 0.02;
+    /**
+     * A river also STOPS where the smoothed fine ground sits at least this many blocks BELOW sea level
+     * -- a real water basin (lake/gulf/ocean inlet) the coarse chord would otherwise stride across to
+     * the far side. The margin keeps a flat coast sitting right AT sea level (which reaches the true
+     * sea a little further on) from tripping it, so this kills the gulf-skip without re-stranding
+     * rivers on coastal flats (the round-8 regression).
+     */
+    private static final int GULF_STOP_MARGIN = 3;
+    /** Flow-distance to the sea (blocks) over which the mouth flares open (widens + shallows) into a delta. */
+    private static final double MOUTH_FLARE_DIST = 64.0;
+    /** Peak extra channel width at the very shore, as a fraction of the normal half-width (1.5 = +150%). */
+    private static final double MOUTH_FLARE_WIDEN = 1.5;
+    /** Peak fraction of channel depth removed at the very shore (1.0 = bed lifts fully to sea level). */
+    private static final double MOUTH_FLARE_SHALLOW = 1.0;
 
     /** Terrain Diffusion encodes sea level as elevation 0 in coarse metres. */
     private static final double SEA_LEVEL_METERS = 0.0;
@@ -265,6 +279,16 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             }
         }
 
+        // STOP AT FINE-SCALE WATER (kill the gulf-skip). The straight coarse chord can cross a fine bay
+        // or lake the coarse map reads as land and keep emitting water to the far side. If the smoothed
+        // fine ground is clearly BELOW sea level here, this column is a real water basin -- stop the
+        // channel and let the natural lake/ocean water take over rather than striding across it. The
+        // GULF_STOP_MARGIN keeps a flat coast right at sea level (which reaches the sea further on, via
+        // the ocean-biome gate above) from tripping this, so it doesn't re-strand rivers on the shore.
+        if (fineSurfaceY != UNKNOWN_SURFACE_Y && fineSurfaceY <= seaLevelY - GULF_STOP_MARGIN) {
+            return null;
+        }
+
         // Never let the river's water surface sit below sea level: floor it at the base level so the
         // mouth meets the ocean flush instead of perching, while the bed clamp below guarantees the
         // channel never incises beneath the sea. The actual hand-off to the ocean happens at the
@@ -301,12 +325,28 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             return new RiverColumn(waterSurfaceY, caveBedY, ceilY);
         }
 
+        // MOUTH FLARE: approaching the sea, widen the channel and pull the bed UP toward sea level, so
+        // the river opens into a shallow, broad delta instead of butting a deep narrow trench against the
+        // seafloor (the abrupt "wall" mouth the user keeps flagging). flare ramps 0 (inland) -> 1 (at the
+        // shore) over MOUTH_FLARE_DIST of flow-distance to the sea; oceanDistance < 0 (no sea found
+        // downstream in-region) leaves flare 0, so only real coastal mouths open up.
+        double flare = 0.0;
+        if (s.oceanDistanceBlocks >= 0.0 && s.oceanDistanceBlocks < MOUTH_FLARE_DIST) {
+            flare = 1.0 - s.oceanDistanceBlocks / MOUTH_FLARE_DIST;
+        }
+        double effHalfWidth = halfWidth * (1.0 + MOUTH_FLARE_WIDEN * flare);
+        int effDepth = (int) Math.round(MAX_CHANNEL_DEPTH_BLOCKS * (1.0 - MOUTH_FLARE_SHALLOW * flare));
+        if (effDepth < 0) {
+            effDepth = 0;
+        }
+
         int bedY;
-        if (s.distanceBlocks <= halfWidth) {
-            // Underwater channel: parabolic cross-section, deepest at the centreline (frac 0),
-            // rising to the water surface at the bank edge (frac 1).
-            double frac = s.distanceBlocks / halfWidth;
-            int depthBlocks = (int) Math.round(MAX_CHANNEL_DEPTH_BLOCKS * (1.0 - frac * frac));
+        if (s.distanceBlocks <= effHalfWidth) {
+            // Underwater channel: parabolic cross-section, deepest at the centreline (frac 0), rising to
+            // the water surface at the bank edge (frac 1). Near the mouth effDepth shrinks toward 0 so
+            // the bed lifts to sea level and blends into the seafloor instead of leaving a wall.
+            double frac = effHalfWidth > 1e-6 ? s.distanceBlocks / effHalfWidth : 1.0;
+            int depthBlocks = (int) Math.round(effDepth * (1.0 - frac * frac));
             bedY = waterSurfaceY - Math.max(0, depthBlocks);
         } else {
             // FEATHERED NATURAL BANK. The apron REACH scales with the local wall height, so a tall cut
@@ -320,7 +360,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                     ? Math.max(0, fineSurfaceY - waterSurfaceY) : BANK_DEFAULT_WALL;
             double bankReach = Math.min(BANK_TAPER_MAX_BLOCKS, BANK_TAPER_BLOCKS + FEATHER_PER_WALL_BLOCK * wallHeight)
                     + BANK_EDGE_VARIATION * bankEdgeNoise(blockX, blockZ);
-            double over = s.distanceBlocks - halfWidth;
+            double over = s.distanceBlocks - effHalfWidth;
             if (over > bankReach) {
                 return null; // past the feathered apron: undisturbed natural terrain
             }
