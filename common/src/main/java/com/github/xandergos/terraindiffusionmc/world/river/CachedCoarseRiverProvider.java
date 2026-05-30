@@ -76,10 +76,20 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final double WIDTH_PER_SQRT_FLOW = 0.8;
     /** Deepest carve below the water surface, at the channel centreline (tapers to 0 at the banks). */
     private static final int MAX_CHANNEL_DEPTH_BLOCKS = 6;
-    /** Blocks the carved dry bank extends beyond the water channel's half-width before terrain resumes. */
-    private static final double BANK_TAPER_BLOCKS = 20.0;
-    /** Bank climb per block away from the waterline (blocks of rise per horizontal block). Lower = gentler. */
+    /** Base feathered-bank reach beyond the water half-width, in blocks (widened further for tall cuts). */
+    private static final double BANK_TAPER_BLOCKS = 34.0;
+    /** Superseded by the height-scaled feather below; kept as a reference knob (no longer read). */
     private static final double BANK_TAPER_SLOPE = 0.35;
+    /** Max feathered-bank reach beyond the water half-width, in blocks (tall cuts get the widest apron). */
+    private static final double BANK_TAPER_MAX_BLOCKS = 50.0;
+    /** Extra apron reach per block of wall height -- taller cuts feather WIDER so they never cliff. */
+    private static final double FEATHER_PER_WALL_BLOCK = 0.6;
+    /** Concavity of the bank apron: &gt;1 = gentle near the water, curving up into the hillside (no flat ramp). */
+    private static final double BANK_PROFILE_EXP = 1.7;
+    /** Peak +/- wobble of the apron's outer edge, in blocks, so the bank top isn't a machined line. */
+    private static final double BANK_EDGE_VARIATION = 6.0;
+    /** Fallback wall height (blocks) used to size the apron when the fine surface isn't sampled yet. */
+    private static final int BANK_DEFAULT_WALL = 8;
     /** Water surface sits this many blocks below the coarse terrain elevation. Primary anti-flood knob. */
     private static final int WATER_INSET_BLOCKS = 1;
     /**
@@ -206,7 +216,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         }
         // Carve the water channel (within the half-width) plus a tapered dry bank just outside it,
         // so the river edge slopes into the terrain instead of being cut as a vertical wall.
-        double bankOuter = halfWidth + BANK_TAPER_BLOCKS;
+        double bankOuter = halfWidth + BANK_TAPER_MAX_BLOCKS + BANK_EDGE_VARIATION;
         if (s.distanceBlocks > bankOuter) {
             return null;
         }
@@ -299,14 +309,25 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             int depthBlocks = (int) Math.round(MAX_CHANNEL_DEPTH_BLOCKS * (1.0 - frac * frac));
             bedY = waterSurfaceY - Math.max(0, depthBlocks);
         } else {
-            // Dry bank: start at the LOCAL grade (waterSurfaceY + RIVER_INCISION_BLOCKS, i.e. the fine
-            // ground the surface was just seated below) and ramp UP from there, so the bank is never
-            // shaved BELOW the grade that contains the water. Otherwise a flat (savanna/plains) gets a
-            // shelf cut down to the waterline and the river spills out sideways. The carve still
-            // self-limits where this rises above the natural terrain (min() keeps terrain), so only
-            // over-steep banks get shaved back.
+            // FEATHERED NATURAL BANK. The apron REACH scales with the local wall height, so a tall cut
+            // gets a much WIDER, gentler bank instead of a flat vertical cliff (user: "feather the cliffs
+            // to accommodate, make cliffs less flat and boring"); the profile is an eased CONCAVE curve
+            // (a natural half-arch apron), not a straight ramp; and the outer edge wobbles a little so it
+            // isn't a machined line. It rises from a small containing lip at the waterline up toward the
+            // terrain top. The carve self-limits via min(terrain), so only over-steep ground is shaved.
+            // (Walls taller than TUNNEL_ROOF_THRESHOLD never reach here -- those bore a cave instead.)
+            int wallHeight = (fineSurfaceY != UNKNOWN_SURFACE_Y)
+                    ? Math.max(0, fineSurfaceY - waterSurfaceY) : BANK_DEFAULT_WALL;
+            double bankReach = Math.min(BANK_TAPER_MAX_BLOCKS, BANK_TAPER_BLOCKS + FEATHER_PER_WALL_BLOCK * wallHeight)
+                    + BANK_EDGE_VARIATION * bankEdgeNoise(blockX, blockZ);
             double over = s.distanceBlocks - halfWidth;
-            bedY = waterSurfaceY + RIVER_INCISION_BLOCKS + (int) Math.round(over * BANK_TAPER_SLOPE);
+            if (over > bankReach) {
+                return null; // past the feathered apron: undisturbed natural terrain
+            }
+            double u = bankReach > 1e-6 ? over / bankReach : 1.0;        // 0 at the waterline, 1 at apron top
+            double climb = wallHeight + RIVER_INCISION_BLOCKS;           // rise from the water seat to terrain top
+            int rise = (int) Math.round(Math.pow(u, BANK_PROFILE_EXP) * climb);
+            bedY = waterSurfaceY + Math.max(RIVER_INCISION_BLOCKS, rise); // keep a containing lip at the edge
         }
         // The water SURFACE is floored at sea level (above), but the BED is deliberately NOT clamped
         // there: the channel is allowed to sit a few blocks below the waterline so the river has real
@@ -397,6 +418,15 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         } catch (Exception e) {
             return UNKNOWN_SURFACE_Y; // never block worldgen on a probe failure
         }
+    }
+
+    /** Small deterministic value in [-1, 1] used to wobble the feathered-bank edge so it isn't machined. */
+    private static double bankEdgeNoise(int x, int z) {
+        double m = 0.5 * Math.sin(x * 0.0807 + z * 0.0531)
+                 + 0.5 * Math.sin(x * 0.1313 - z * 0.1097);
+        if (m < -1.0) m = -1.0;
+        if (m > 1.0) m = 1.0;
+        return m;
     }
 
     /** The ocean (sea) biomes. Rivers/coasts are deliberately excluded so the channel runs to the real sea. */
