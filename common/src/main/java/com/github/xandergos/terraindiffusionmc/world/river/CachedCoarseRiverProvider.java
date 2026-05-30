@@ -93,6 +93,18 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     /** Sentinel returned by {@link #sampleFineSurfaceY} when the fine heightmap tile isn't ready yet. */
     private static final int UNKNOWN_SURFACE_Y = Integer.MIN_VALUE;
     /**
+     * Half-size (blocks) of the box-average window {@link #sampleFineSurfaceY} applies to the fine
+     * heightmap before the water surface is clamped to it. The ML heightmap carries high-frequency
+     * elevation noise that is slope-amplified, so it is strongest on steep high-relief terrain
+     * (badlands, dunes); clamping the water surface to the raw per-column height stamped that noise
+     * straight onto the WATER -- the river's surface mirrored the ground's stair-step pattern, and the
+     * column-to-column jumps left air gaps. A window wide enough to span the noise wavelengths (~25
+     * blocks across at radius 12 nulls both the ~6- and ~24-block bands) cancels it while still
+     * following the broad local grade, so the surface stays smooth AND keeps the 12/n anti-perch clamp.
+     * Lower it if a river perches on a genuinely sharp drop; raise it if terrain pattern still bleeds.
+     */
+    private static final int FINE_SMOOTH_RADIUS = 12;
+    /**
      * Mouth drawdown. Near the coast the water surface is capped to at most this many blocks above
      * sea level per block of flow-distance from the sea, so a river ramps down to sea level at its
      * mouth instead of perching above the ocean or striding across a gulf (the coarse map
@@ -202,12 +214,13 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // FINE-HEIGHT CLAMP (terrain-following, step 1). The surface so far comes only from the COARSE
         // map, which over-predicts local height in rough terrain -> the smooth coarse surface can sit
         // well ABOVE the real fine ground and the river hangs in the air / perches (worst in dense
-        // forest and on flats, where it's most visible). Pull the surface down to the actual FINE ML
+        // forest and on flats, where it's most visible). Pull the surface down toward the local FINE ML
         // terrain -- the SAME bare-ground heightmap the chunks are built from and the fluid picker
         // reads (trees are features placed LATER; they are NOT in this height, so canopy can't inflate
-        // it) -- and seat it RIVER_INCISION_BLOCKS below local grade so the channel always sits IN the
-        // ground, contained by a small bank, instead of spilling. This only ever LOWERS the surface (a
-        // min), so the descent to the sea stays downhill and no river is ever lifted.
+        // it), BOX-SMOOTHED first (see sampleFineSurfaceY) so the heightmap's high-frequency noise is
+        // NOT stamped onto the water -- and seat it RIVER_INCISION_BLOCKS below local grade so the
+        // channel always sits IN the ground, contained by a small bank, instead of spilling. This only
+        // ever LOWERS the surface (a min), so the descent to the sea stays downhill and no river is lifted.
         int fineSurfaceY = sampleFineSurfaceY(blockX, blockZ);
         if (fineSurfaceY != UNKNOWN_SURFACE_Y) {
             int seatedY = fineSurfaceY - RIVER_INCISION_BLOCKS;
@@ -281,12 +294,20 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     }
 
     /**
-     * The FINE ML terrain surface Y at a column -- the bare-ground heightmap the chunks are built from
-     * (BEFORE any trees/features are placed; canopy is NOT in this height) -- or {@link #UNKNOWN_SURFACE_Y}
-     * if the tile isn't ready. Reads the SAME tile-cached {@link LocalTerrainProvider#fetchHeightmap}
-     * +{@link HeightConverter} the fluid picker uses (1-arg overload, current scale) so it agrees
-     * block-for-block with the generated ground, and shares the cached tile with {@link #isOceanColumn}.
-     * Used by the fine-height clamp so the coarse-driven surface stops perching above the real ground.
+     * The FINE ML terrain surface Y at a column, BOX-AVERAGED over a {@link #FINE_SMOOTH_RADIUS} window
+     * -- a low-pass of the bare-ground heightmap the chunks are built from (BEFORE any trees/features
+     * are placed; canopy is NOT in this height) -- or {@link #UNKNOWN_SURFACE_Y} if the tile isn't ready.
+     * Reads the SAME tile-cached {@link LocalTerrainProvider#fetchHeightmap}+{@link HeightConverter} the
+     * fluid picker uses (1-arg overload, current scale), shared with {@link #isOceanColumn}.
+     *
+     * <p>It is deliberately SMOOTHED, not the raw per-column height: the ML heightmap carries
+     * high-frequency, slope-amplified elevation noise (strongest on steep high-relief terrain --
+     * badlands, dunes), and clamping the water surface to the raw height stamped that noise straight
+     * onto the water, so the river's surface mirrored the ground's stair-step pattern (and the
+     * column-to-column jumps left air gaps). Averaging over the window cancels the noise while still
+     * tracking the broad local grade, so the surface stays smooth AND still stops perching above the
+     * real ground. The whole window comes from the one already-fetched tile (it only clamps at the
+     * tile edge), so there is no extra fetch -- just cheap arithmetic over a strip the river is near.</p>
      */
     private int sampleFineSurfaceY(int blockX, int blockZ) {
         try {
@@ -301,9 +322,24 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             if (data == null || data.heightmap == null) {
                 return UNKNOWN_SURFACE_Y;
             }
-            int lx = Math.max(0, Math.min(data.width - 1, blockX - blockStartX));
-            int lz = Math.max(0, Math.min(data.height - 1, blockZ - blockStartZ));
-            return HeightConverter.convertToMinecraftHeight(data.heightmap[lz][lx]);
+            int cx = blockX - blockStartX;
+            int cz = blockZ - blockStartZ;
+            int lx0 = Math.max(0, cx - FINE_SMOOTH_RADIUS);
+            int lx1 = Math.min(data.width - 1, cx + FINE_SMOOTH_RADIUS);
+            int lz0 = Math.max(0, cz - FINE_SMOOTH_RADIUS);
+            int lz1 = Math.min(data.height - 1, cz + FINE_SMOOTH_RADIUS);
+            long sum = 0L;
+            int count = 0;
+            for (int lz = lz0; lz <= lz1; lz++) {
+                for (int lx = lx0; lx <= lx1; lx++) {
+                    sum += HeightConverter.convertToMinecraftHeight(data.heightmap[lz][lx]);
+                    count++;
+                }
+            }
+            if (count == 0) {
+                return UNKNOWN_SURFACE_Y;
+            }
+            return (int) Math.round((double) sum / (double) count);
         } catch (Exception e) {
             return UNKNOWN_SURFACE_Y; // never block worldgen on a probe failure
         }
