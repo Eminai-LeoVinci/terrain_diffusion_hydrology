@@ -13,33 +13,41 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 
 /**
- * Gives native rivers a real, biome-appropriate FOUNDATION and stops them ever hanging in the air.
+ * Gives native rivers a real, biome-appropriate FOUNDATION, contains the water, and stops the channel
+ * ever hanging in the air. Runs as a post-generation pass right after the cave surface cleaner (so the
+ * aquifer water and the surface blocks already exist) and walks every column the river touches.
  *
- * <p>The river carve is {@code min}'d into the density, so it can only remove terrain — where a vanilla
- * cave happens to undercut a river bed it punches a hole, and where the coarse routing runs a channel
- * across a large cavity the carved tube floats. This post-generation pass (run right after the cave
- * surface cleaner, so water and surface blocks already exist) walks every column of the chunk and, for
- * the WET part of a river channel:</p>
- * <ol>
- *   <li><b>Paints the bed</b> with a biome-appropriate substrate — red sand / terracotta in badlands,
- *       sand / sandstone in deserts, clay / moss / tuff / mossy cobble in river caves, gravel / dirt /
- *       clay elsewhere — so the channel floor reads as ground, not generic stone.</li>
- *   <li><b>Fills any void directly under the bed</b> (a cave mouth the channel crossed) so the water
- *       always has a floor — no holes, and the "guard rail" has something to sit on when terrain dips.</li>
- *   <li><b>Drops a solid support embankment</b> down to the first real ground wherever the bed is
- *       suspended over a cavity, so a cave river sits in carved rock instead of a floating half-tube.</li>
- * </ol>
+ * <p>The river carve is {@code min}'d into the density, so it can only REMOVE terrain. Three artefacts
+ * follow, each handled here per column kind:</p>
+ * <ul>
+ *   <li><b>Wet channel bed</b> — paint a biome-appropriate riverbed substrate (red sand / terracotta in
+ *       badlands, sand / sandstone in deserts, clay / moss / tuff / mossy cobble in river caves, gravel
+ *       / dirt / clay elsewhere); fill any cave void under the bed (no holes); and drop a solid support
+ *       embankment down to the cavity floor so the channel never floats.</li>
+ *   <li><b>River-cave rim</b> — the tube's side wall is the surrounding rock, which a pre-existing
+ *       vanilla cavern can carve away, letting the water spill out. Rebuild the rim as a solid rock rail
+ *       (and support it to the floor) so the cave river is cupped.</li>
+ *   <li><b>Surface bank</b> — the bank carve drops below the original heightmap, so the surface system
+ *       and the cave cleaner leave the exposed face as bare STONE. Re-skin it with the column's TRUE
+ *       biome surface (grass / forest floor / sand / …) — biome-based, not driven by the carved-away
+ *       surroundings.</li>
+ * </ul>
  *
- * <p>It never overwrites fluids and only touches air / natural-ground cells at or below the bed, so it
- * leaves the open water, the banks, and the surface rules' work untouched.</p>
+ * <p>It never overwrites fluids and only touches air / natural-ground cells, so it leaves the open water
+ * itself untouched.</p>
  */
 public final class TerrainDiffusionRiverFoundation {
-    /** Biome substrate band thickness at the bed top, in blocks. */
+    /** Top band thickness (substrate / rim rock / biome skin), in blocks. */
     private static final int SUBSTRATE_DEPTH = 3;
     /** If no solid ground is found within this many blocks below the bed, the bed is treated as holed. */
     private static final int VOID_TRIGGER_DEPTH = 3;
     /** Cap on how far a support embankment is filled down toward a cavity floor, in blocks. */
     private static final int PILLAR_MAX_DROP = 40;
+
+    // Column kinds (which band material to lay).
+    private static final int BAND_BED = 0;       // underwater riverbed substrate
+    private static final int BAND_CAVE_RIM = 1;  // solid rock rail cupping a cave river
+    private static final int BAND_LAND_BANK = 2; // biome surface re-skin of a carved bank
 
     private TerrainDiffusionRiverFoundation() {}
 
@@ -65,20 +73,17 @@ public final class TerrainDiffusionRiverFoundation {
                 if (rc == null) {
                     continue;
                 }
-                // Only the WET channel gets a foundation; dry banks / dry cave rims are left to the
-                // ordinary surface so we don't recolour or re-cut undisturbed land.
-                if (rc.bedY >= rc.waterSurfaceY) {
-                    continue;
-                }
                 int bedY = rc.bedY;
-                if (bedY - 1 < minY || bedY - 1 > maxY) {
+                if (bedY - 1 < minY || bedY > maxY) {
                     continue;
                 }
                 boolean cave = rc.ceilY != RiverProvider.RiverColumn.OPEN_SKY;
+                boolean wet = bedY <= rc.waterSurfaceY; // bed at/below the waterline = underwater channel (incl. edge)
                 short biome = tile.biomeAt(x, z);
 
-                // 1. Find the existing solid bed top just below the channel (water sits above it). If
-                //    nothing solid is within VOID_TRIGGER_DEPTH, a cave holed the bed — rebuild it.
+                // Find the top solid block at/just below the bed (water sits above a wet bed; the dry
+                // bank/rim surface sits at the bed). If nothing solid is within VOID_TRIGGER_DEPTH a cave
+                // holed it -> rebuild from just under the bed.
                 int bedTop = Integer.MIN_VALUE;
                 int searchLow = Math.max(minY, bedY - VOID_TRIGGER_DEPTH);
                 for (int y = Math.min(bedY, maxY); y >= searchLow; y--) {
@@ -89,40 +94,67 @@ public final class TerrainDiffusionRiverFoundation {
                     }
                 }
                 if (bedTop == Integer.MIN_VALUE) {
-                    bedTop = Math.min(bedY - 1, maxY); // build a fresh floor just under the channel
+                    bedTop = Math.min(bedY - 1, maxY);
                 }
 
-                // 2. Paint biome substrate down from the bed top (filling air repairs a holed bed).
-                for (int k = 0; k < SUBSTRATE_DEPTH; k++) {
-                    int y = bedTop - k;
-                    if (y < minY) {
-                        break;
-                    }
-                    mutable.set(x, y, z);
-                    BlockState st = chunk.getBlockState(mutable);
-                    if (st.isAir() || isSolidGround(st)) {
-                        chunk.setBlockState(mutable, substrate(biome, cave, k, x, y, z), 0);
-                    }
+                int kind;
+                boolean fillCave;
+                if (wet) {
+                    kind = BAND_BED;
+                    fillCave = cave;
+                } else if (cave) {
+                    kind = BAND_CAVE_RIM; // dry cave rim -> solid containing rail
+                    fillCave = true;
+                } else {
+                    kind = BAND_LAND_BANK; // dry surface bank -> biome skin
+                    fillCave = false;
                 }
 
-                // 3. Support embankment: below the substrate band, fill any void down to the first real
-                //    ground (or the cap) so the channel can never float over a cavity.
-                int y = bedTop - SUBSTRATE_DEPTH;
-                int dropped = 0;
-                while (y >= minY && dropped < PILLAR_MAX_DROP) {
-                    mutable.set(x, y, z);
-                    BlockState st = chunk.getBlockState(mutable);
-                    if (isSolidGround(st)) {
-                        break; // reached real ground -> supported
-                    }
-                    if (!st.isAir()) {
-                        break; // fluid / other -> stop, never punch through water
-                    }
-                    chunk.setBlockState(mutable, deepFill(cave, y, x, z), 0);
-                    dropped++;
-                    y--;
-                }
+                paintBand(chunk, mutable, x, z, bedTop, minY, kind, biome, cave);
+                support(chunk, mutable, x, z, bedTop - SUBSTRATE_DEPTH, minY, fillCave);
             }
+        }
+    }
+
+    /** Lay the {@link #SUBSTRATE_DEPTH}-thick top band for a column, choosing material by {@code kind}. */
+    private static void paintBand(ChunkAccess chunk, BlockPos.MutableBlockPos mutable,
+                                  int x, int z, int bedTop, int minY, int kind, short biome, boolean cave) {
+        for (int k = 0; k < SUBSTRATE_DEPTH; k++) {
+            int y = bedTop - k;
+            if (y < minY) {
+                break;
+            }
+            mutable.set(x, y, z);
+            BlockState st = chunk.getBlockState(mutable);
+            if (!(st.isAir() || isSolidGround(st))) {
+                continue; // never overwrite a fluid
+            }
+            BlockState repl = switch (kind) {
+                case BAND_CAVE_RIM -> caveRock(x, y, z);
+                case BAND_LAND_BANK -> (k == 0 ? biomeTop(biome) : biomeFiller(biome));
+                default -> substrate(biome, cave, k, x, y, z);
+            };
+            chunk.setBlockState(mutable, repl, 0);
+        }
+    }
+
+    /** Fill any void below the band down to the first real ground (or the cap), so nothing floats. */
+    private static void support(ChunkAccess chunk, BlockPos.MutableBlockPos mutable,
+                                int x, int z, int startY, int minY, boolean cave) {
+        int y = startY;
+        int dropped = 0;
+        while (y >= minY && dropped < PILLAR_MAX_DROP) {
+            mutable.set(x, y, z);
+            BlockState st = chunk.getBlockState(mutable);
+            if (isSolidGround(st)) {
+                break; // reached real ground -> supported
+            }
+            if (!st.isAir()) {
+                break; // fluid / other -> stop, never punch through water
+            }
+            chunk.setBlockState(mutable, deepFill(cave, y, x, z), 0);
+            dropped++;
+            y--;
         }
     }
 
@@ -176,7 +208,45 @@ public final class TerrainDiffusionRiverFoundation {
         }
     }
 
-    /** Block used to backfill a support embankment beneath the bed; blends with cave rock when boring. */
+    /** True biome SURFACE block for re-skinning a carved bank (driven by biome, not the exposed stone). */
+    private static BlockState biomeTop(short biome) {
+        return switch (biome) {
+            case BiomePalette.DESERT, BiomePalette.BEACH, BiomePalette.SNOWY_BEACH -> Blocks.SAND.defaultBlockState();
+            case BiomePalette.BADLANDS, BiomePalette.ERODED_BADLANDS, BiomePalette.WOODED_BADLANDS -> Blocks.RED_SAND.defaultBlockState();
+            case BiomePalette.STONY_SHORE, BiomePalette.STONY_PEAKS, BiomePalette.JAGGED_PEAKS,
+                 BiomePalette.WINDSWEPT_HILLS -> Blocks.STONE.defaultBlockState();
+            case BiomePalette.WINDSWEPT_GRAVELLY_HILLS -> Blocks.GRAVEL.defaultBlockState();
+            case BiomePalette.SNOWY_PLAINS, BiomePalette.ICE_SPIKES, BiomePalette.SNOWY_TAIGA,
+                 BiomePalette.SNOWY_SLOPES, BiomePalette.FROZEN_PEAKS, BiomePalette.GROVE -> Blocks.SNOW_BLOCK.defaultBlockState();
+            case BiomePalette.MUSHROOM_FIELDS -> Blocks.MYCELIUM.defaultBlockState();
+            case BiomePalette.OLD_GROWTH_PINE_TAIGA, BiomePalette.OLD_GROWTH_SPRUCE_TAIGA,
+                 BiomePalette.TAIGA -> Blocks.PODZOL.defaultBlockState();
+            default -> Blocks.GRASS_BLOCK.defaultBlockState();
+        };
+    }
+
+    /** Under-surface filler matching {@link #biomeTop}. */
+    private static BlockState biomeFiller(short biome) {
+        return switch (biome) {
+            case BiomePalette.DESERT, BiomePalette.BEACH, BiomePalette.SNOWY_BEACH -> Blocks.SANDSTONE.defaultBlockState();
+            case BiomePalette.BADLANDS, BiomePalette.ERODED_BADLANDS, BiomePalette.WOODED_BADLANDS -> Blocks.TERRACOTTA.defaultBlockState();
+            case BiomePalette.STONY_SHORE, BiomePalette.STONY_PEAKS, BiomePalette.JAGGED_PEAKS,
+                 BiomePalette.WINDSWEPT_HILLS, BiomePalette.WINDSWEPT_GRAVELLY_HILLS,
+                 BiomePalette.FROZEN_PEAKS, BiomePalette.SNOWY_SLOPES -> Blocks.STONE.defaultBlockState();
+            default -> Blocks.DIRT.defaultBlockState();
+        };
+    }
+
+    /** Mossy cave-wall mix for a river-cave rim/rail so it blends with the cavern (lush-leaning). */
+    private static BlockState caveRock(int x, int y, int z) {
+        double r = noise(x, z, 0x6363_00 + (y & 0xFF));
+        if (r < 0.45) return Blocks.STONE.defaultBlockState();
+        if (r < 0.72) return Blocks.TUFF.defaultBlockState();
+        if (r < 0.90) return Blocks.MOSSY_COBBLESTONE.defaultBlockState();
+        return Blocks.MOSS_BLOCK.defaultBlockState();
+    }
+
+    /** Block used to backfill a support embankment beneath the band; blends with cave rock when boring. */
     private static BlockState deepFill(boolean cave, int y, int x, int z) {
         if (y <= 0) {
             return Blocks.DEEPSLATE.defaultBlockState();
