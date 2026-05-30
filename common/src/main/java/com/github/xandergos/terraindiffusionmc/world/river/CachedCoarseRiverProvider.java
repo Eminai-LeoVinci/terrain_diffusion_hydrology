@@ -81,9 +81,9 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     /** Superseded by the height-scaled feather below; kept as a reference knob (no longer read). */
     private static final double BANK_TAPER_SLOPE = 0.35;
     /** Max feathered-bank reach beyond the water half-width, in blocks (tall cuts get the widest apron). */
-    private static final double BANK_TAPER_MAX_BLOCKS = 64.0;
-    /** Extra apron reach per block of wall height -- taller cuts feather WIDER so they round over, never cliff. */
-    private static final double FEATHER_PER_WALL_BLOCK = 1.0;
+    private static final double BANK_TAPER_MAX_BLOCKS = 96.0;
+    /** Extra UPHILL-CUT apron reach per block of wall height -- taller cuts feather much WIDER so they round over into a gentle slope, never a wall. */
+    private static final double FEATHER_PER_WALL_BLOCK = 2.2;
     /** Superseded by the smoothstep apron profile (rounds over at the hilltop); kept as a reference knob. */
     private static final double BANK_PROFILE_EXP = 1.7;
     /**
@@ -95,6 +95,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final double BANK_EDGE_VARIATION = 10.0;
     /** Fallback wall height (blocks) used to size the apron when the fine surface isn't sampled yet. */
     private static final int BANK_DEFAULT_WALL = 8;
+    /**
+     * Width (blocks) of the thin containing levee laid on the DOWNHILL side of a river crossing a slope --
+     * where the local ground is at or below the water, the bank can't descend below the pool without
+     * spilling it, so instead of a wide flat platform that cliffs off (user: "it just looks like it's
+     * straight lifting the terrain up") we lay only this narrow lip and hand straight back to the natural
+     * terrain. Small = the river hugs the real ground with a minimal bank; larger = a broader levee.
+     */
+    private static final int BANK_BERM_BLOCKS = 3;
     /** Water surface sits this many blocks below the coarse terrain elevation. Primary anti-flood knob. */
     private static final int WATER_INSET_BLOCKS = 1;
     /**
@@ -119,6 +127,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * Lower it if a river perches on a genuinely sharp drop; raise it if terrain pattern still bleeds.
      */
     private static final int FINE_SMOOTH_RADIUS = 12;
+    /**
+     * Tight box-average radius (blocks) used to sample the LOCAL ground for bank shaping. The water datum
+     * uses the wide {@link #FINE_SMOOTH_RADIUS} (so the surface stays smooth), but the dry bank must follow
+     * the REAL ground -- on a slope the wide average sits well above the true downhill ground, which is what
+     * made the bank perch on a platform. A small radius tracks the actual grade so the bank descends to meet
+     * lower ground instead of holding flat and cliffing off.
+     */
+    private static final int LOCAL_SURFACE_RADIUS = 3;
 
     // --- River caves (bore through a mountain instead of open-cutting a canyon) ---
     /**
@@ -176,13 +192,13 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * only opens the immediate mouth (thicker roof stays a closed tunnel, preserving the caves the user
      * loves); large = more of the river's mountain crossing opens into a rounded valley.
      */
-    private static final double DOME_OVER_FADE = 24.0;
+    private static final double DOME_OVER_FADE = 32.0;
     /** The dome surface meets the cave opening this many blocks above the roof (a thin framing lip). */
     private static final int DOME_RIM_LIP = 1;
     /** Horizontal dome reach per block of plug height above the opening (bigger = a wider, gentler dome). */
-    private static final double DOME_REACH_PER_HEIGHT = 1.6;
+    private static final double DOME_REACH_PER_HEIGHT = 2.2;
     /** Cap on the dome's horizontal reach, in blocks. */
-    private static final double DOME_MAX_REACH = 40.0;
+    private static final double DOME_MAX_REACH = 56.0;
     /** Peak +/- erosion displacement of a carved cliff/dome face, in blocks (gouges/ledges, not a smooth slope). */
     private static final double EROSION_DEPTH = 3.0;
     /** Wall height (blocks) at which apron erosion reaches full strength -- short banks stay smooth, tall cliffs erode. */
@@ -459,28 +475,46 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             int depthBlocks = (int) Math.round(effDepth * (1.0 - frac * frac));
             bedY = waterSurfaceY - Math.max(0, depthBlocks);
         } else {
-            // FEATHERED NATURAL BANK -- a "hobbit-hole" round-over, not a flat wall. The apron REACH
-            // scales with the local wall height, so a tall cut gets a much WIDER bank; the profile is a
-            // SMOOTHSTEP (ease-in-ease-out), so it leaves a low lip at the waterline, steepens through the
-            // belly, then ROUNDS OVER as it meets the hilltop instead of cliffing at the top (user: "that
-            // beautiful gradual taper for the cliffs... think almost hobbit hole like"); and the outer
-            // edge wobbles a little so it isn't a machined line. The carve self-limits via min(terrain),
-            // so only over-steep ground is shaved. (Walls taller than TUNNEL_ROOF_THRESHOLD never reach
-            // here -- those bore a cave instead.)
-            int wallHeight = (fineSurfaceY != UNKNOWN_SURFACE_Y)
-                    ? Math.max(0, fineSurfaceY - waterSurfaceY) : BANK_DEFAULT_WALL;
-            double bankReach = Math.min(BANK_TAPER_MAX_BLOCKS, BANK_TAPER_BLOCKS + FEATHER_PER_WALL_BLOCK * wallHeight)
-                    + BANK_EDGE_VARIATION * bankEdgeNoise(blockX, blockZ);
+            // NATURAL BANK THAT FOLLOWS THE LOCAL GROUND (asymmetric: wide gentle cut uphill, thin levee
+            // downhill). The old apron always rose from the waterline to a fixed wall height, so where a
+            // river crossed a slope its DOWNHILL side held a flat platform out to the apron edge and then
+            // dropped off a hidden stone cliff -- the "river riding a raised stripe / jagged cliff" the user
+            // dislikes ("it just looks like it's straight lifting the terrain up"). Decide per column from
+            // the LOCAL (tightly-sampled) surface, which follows the real ground rather than the
+            // wide-smoothed water datum:
+            //   * UPHILL (local ground ABOVE the water): feather the cut DOWN over a wide smoothstep apron
+            //     so the bank is a gentle rounded slope, never a wall; reach scales with height so tall
+            //     cuts feather widest, and erosion roughens tall faces (user: "some erosion to the cliff").
+            //   * DOWNHILL/FLUSH (local ground AT or BELOW the water): the bank can't descend below the pool
+            //     without spilling it, so lay only a thin containing levee at the waterline and hand straight
+            //     back to the natural terrain -- the river sits IN the land with a small bank instead of on a
+            //     built-up platform.
+            // (Walls taller than TUNNEL_ROOF_THRESHOLD never reach here -- those bore a cave instead.)
+            int localSurfaceY = sampleFineSurfaceY(blockX, blockZ, LOCAL_SURFACE_RADIUS);
+            int targetTopY = (localSurfaceY != UNKNOWN_SURFACE_Y)
+                    ? localSurfaceY : waterSurfaceY + BANK_DEFAULT_WALL;
             double over = s.distanceBlocks - effHalfWidth;
-            if (over > bankReach) {
-                return null; // past the feathered apron: undisturbed natural terrain
+            if (targetTopY > waterSurfaceY) {
+                // Uphill cut: gentle wide rounded slope from the waterline lip up to the real ground.
+                int wallHeight = targetTopY - waterSurfaceY;
+                double bankReach = Math.min(BANK_TAPER_MAX_BLOCKS,
+                        BANK_TAPER_BLOCKS + FEATHER_PER_WALL_BLOCK * wallHeight)
+                        + BANK_EDGE_VARIATION * bankEdgeNoise(blockX, blockZ);
+                if (over > bankReach) {
+                    return null; // past the feathered apron: undisturbed natural terrain
+                }
+                double u = bankReach > 1e-6 ? over / bankReach : 1.0;   // 0 at the waterline, 1 at the apron top
+                double erodeAmp = EROSION_DEPTH * Math.min(1.0, wallHeight / EROSION_FULL_HEIGHT);
+                int rise = (int) Math.round(smoothstep01(u) * wallHeight
+                        + erodeAmp * erosionNoise(blockX, blockZ) * u); // eased ramp meets the ground flush, rougher higher up
+                bedY = waterSurfaceY + Math.max(RIVER_INCISION_BLOCKS, rise); // low containing lip at the edge
+            } else {
+                // Downhill / flush: thin levee only, then natural ground takes over (no raised platform).
+                if (over > BANK_BERM_BLOCKS) {
+                    return null; // beyond the levee: undisturbed natural downhill terrain
+                }
+                bedY = waterSurfaceY + RIVER_INCISION_BLOCKS; // thin lip holding the pool at the channel edge
             }
-            double u = bankReach > 1e-6 ? over / bankReach : 1.0;        // 0 at the waterline, 1 at apron top
-            double climb = wallHeight + RIVER_INCISION_BLOCKS;           // rise from the water seat to terrain top
-            double erodeAmp = EROSION_DEPTH * Math.min(1.0, wallHeight / EROSION_FULL_HEIGHT); // tall cliffs erode, short banks stay smooth
-            int rise = (int) Math.round(smoothstep01(u) * climb
-                    + erodeAmp * erosionNoise(blockX, blockZ) * u);     // eased ramp + erosion (clean lip, rougher higher up)
-            bedY = waterSurfaceY + Math.max(RIVER_INCISION_BLOCKS, rise); // keep a containing lip at the edge
         }
         // The water SURFACE is floored at sea level (above), but the BED is deliberately NOT clamped
         // there: the channel is allowed to sit a few blocks below the waterline so the river has real
@@ -538,6 +572,13 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * tile edge), so there is no extra fetch -- just cheap arithmetic over a strip the river is near.</p>
      */
     private int sampleFineSurfaceY(int blockX, int blockZ) {
+        return sampleFineSurfaceY(blockX, blockZ, FINE_SMOOTH_RADIUS);
+    }
+
+    /** As {@link #sampleFineSurfaceY(int, int)} but with an explicit box-average radius: the wide
+     *  {@link #FINE_SMOOTH_RADIUS} keeps the water datum smooth, while a small {@link #LOCAL_SURFACE_RADIUS}
+     *  follows the real local ground for bank shaping (so a downhill bank descends instead of perching). */
+    private int sampleFineSurfaceY(int blockX, int blockZ, int radius) {
         try {
             int tileSize = TerrainDiffusionConfig.tileSize();
             int tileShift = Integer.numberOfTrailingZeros(tileSize);
@@ -552,10 +593,10 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             }
             int cx = blockX - blockStartX;
             int cz = blockZ - blockStartZ;
-            int lx0 = Math.max(0, cx - FINE_SMOOTH_RADIUS);
-            int lx1 = Math.min(data.width - 1, cx + FINE_SMOOTH_RADIUS);
-            int lz0 = Math.max(0, cz - FINE_SMOOTH_RADIUS);
-            int lz1 = Math.min(data.height - 1, cz + FINE_SMOOTH_RADIUS);
+            int lx0 = Math.max(0, cx - radius);
+            int lx1 = Math.min(data.width - 1, cx + radius);
+            int lz0 = Math.max(0, cz - radius);
+            int lz1 = Math.min(data.height - 1, cz + radius);
             long sum = 0L;
             int count = 0;
             for (int lz = lz0; lz <= lz1; lz++) {
