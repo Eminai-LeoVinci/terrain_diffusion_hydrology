@@ -104,6 +104,32 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * Lower it if a river perches on a genuinely sharp drop; raise it if terrain pattern still bleeds.
      */
     private static final int FINE_SMOOTH_RADIUS = 12;
+
+    // --- River caves (bore through a mountain instead of open-cutting a canyon) ---
+    /**
+     * Blocks of (smoothed fine) rock that must loom above the river's water surface before the river
+     * bores a CAVE through it rather than the carve open-cutting a canyon up to the surface. A large
+     * roof means the coarse routing ran the river under a mountain the coarse map didn't resolve;
+     * below this, ordinary feathered open banks handle the hill. Raise to tunnel only through the
+     * biggest mountains; lower to bore through more modest ridges.
+     */
+    private static final int TUNNEL_ROOF_THRESHOLD = 24;
+    /** Tunnel half-width at the entrance, in blocks (the full bore is ~2x this). */
+    private static final double TUNNEL_BASE_HALF_WIDTH = 5.0;
+    /** Extra tunnel half-width per block of roof above the threshold -- wider deeper into the mountain. */
+    private static final double TUNNEL_WIDEN_PER_ROOF = 0.12;
+    /** Cap on tunnel half-width (chamber width). */
+    private static final double TUNNEL_MAX_HALF_WIDTH = 9.0;
+    /** Air headroom carved above the water surface at the entrance, in blocks. */
+    private static final int TUNNEL_BASE_CLEARANCE = 6;
+    /** Extra headroom per block of roof above the threshold -- taller cavern deeper in. */
+    private static final double TUNNEL_CLEARANCE_PER_ROOF = 0.18;
+    /** Cap on tunnel headroom, in blocks. */
+    private static final int TUNNEL_MAX_CLEARANCE = 16;
+    /** Width of the dry rock rim between the tunnel water and its wall, in blocks. */
+    private static final double TUNNEL_LEDGE_BLOCKS = 2.0;
+    /** Height the dry rim sits above the water surface, in blocks (keeps the rim out of the water). */
+    private static final int TUNNEL_RIM_RISE = 3;
     /**
      * Mouth drawdown. Near the coast the water surface is capped to at most this many blocks above
      * sea level per block of flow-distance from the sea, so a river ramps down to sea level at its
@@ -235,6 +261,34 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // fine-terrain gate above; here we just keep the surface well-behaved as it ramps to the coast.
         if (waterSurfaceY < seaLevelY) {
             waterSurfaceY = seaLevelY;
+        }
+
+        // RIVER CAVE (bore through a mountain). When the smoothed fine terrain looms far above the
+        // coarse-driven water surface, the coarse routing ran the river under a mountain the coarse map
+        // didn't resolve. Open-cutting it makes the giant canyon/cliffs the user dislikes; instead carve
+        // a TUBE around the water and leave the rock above as a roof (ceilY), so the river runs THROUGH
+        // the mountain. The bore widens and heightens deeper in (higher roof) into a chamber, with a dry
+        // rock rim beside the water. Columns outside the bore return null -> solid mountain rock.
+        int roofHeight = (fineSurfaceY != UNKNOWN_SURFACE_Y) ? (fineSurfaceY - waterSurfaceY) : 0;
+        if (roofHeight > TUNNEL_ROOF_THRESHOLD) {
+            double over = roofHeight - TUNNEL_ROOF_THRESHOLD;
+            double tunnelHalf = Math.min(TUNNEL_MAX_HALF_WIDTH, TUNNEL_BASE_HALF_WIDTH + TUNNEL_WIDEN_PER_ROOF * over);
+            if (s.distanceBlocks > tunnelHalf) {
+                return null; // outside the bore: solid mountain rock
+            }
+            int clearance = (int) Math.round(Math.min((double) TUNNEL_MAX_CLEARANCE,
+                    TUNNEL_BASE_CLEARANCE + TUNNEL_CLEARANCE_PER_ROOF * over));
+            int ceilY = waterSurfaceY + clearance;
+            double waterHalf = Math.max(halfWidth, tunnelHalf - TUNNEL_LEDGE_BLOCKS);
+            int caveBedY;
+            if (s.distanceBlocks <= waterHalf) {
+                double frac = s.distanceBlocks / waterHalf;
+                int depthBlocks = (int) Math.round(MAX_CHANNEL_DEPTH_BLOCKS * (1.0 - frac * frac));
+                caveBedY = waterSurfaceY - Math.max(0, depthBlocks);
+            } else {
+                caveBedY = waterSurfaceY + TUNNEL_RIM_RISE; // dry rock rim against the tunnel wall
+            }
+            return new RiverColumn(waterSurfaceY, caveBedY, ceilY);
         }
 
         int bedY;

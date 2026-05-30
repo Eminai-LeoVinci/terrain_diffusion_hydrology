@@ -17,14 +17,28 @@ public interface RiverProvider {
 
     /** Per-column river geometry, in Minecraft block-Y units. */
     final class RiverColumn {
+        /** Sentinel {@link #ceilY}: open channel -- the carve opens the column all the way to the surface. */
+        public static final int OPEN_SKY = Integer.MAX_VALUE;
+
         /** Block Y the river water fills up to. */
         public final int waterSurfaceY;
-        /** Block Y of the carved channel floor (always &lt; {@link #waterSurfaceY}). */
+        /** Block Y of the carved channel floor (always &lt; {@link #waterSurfaceY} in the wet channel). */
         public final int bedY;
+        /**
+         * Block Y of the channel CEILING. {@link #OPEN_SKY} for an ordinary open river (carve opens to
+         * the surface). Finite for a river CAVE boring through a mountain: the carve stops here and
+         * leaves the rock above intact as a roof, so the river runs through a tunnel, not a canyon.
+         */
+        public final int ceilY;
 
         public RiverColumn(int waterSurfaceY, int bedY) {
+            this(waterSurfaceY, bedY, OPEN_SKY);
+        }
+
+        public RiverColumn(int waterSurfaceY, int bedY, int ceilY) {
             this.waterSurfaceY = waterSurfaceY;
             this.bedY = bedY;
+            this.ceilY = ceilY;
         }
     }
 }

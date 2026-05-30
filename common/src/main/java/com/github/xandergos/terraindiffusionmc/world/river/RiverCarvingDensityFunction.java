@@ -39,7 +39,13 @@ public final class RiverCarvingDensityFunction implements DensityFunction {
         if (rc == null) {
             return NO_CARVE;
         }
-        // (bedY - y)/scale: > 0 below the bed (solid), < 0 above it (carved to air up to the surface).
+        // River CAVE roof: above the channel ceiling keep the terrain solid (the mountain the river
+        // bores through), so the river runs through a tunnel rather than an open canyon. Open rivers
+        // use ceilY == OPEN_SKY (Integer.MAX_VALUE), so this never triggers and carving is unchanged.
+        if (y > rc.ceilY) {
+            return NO_CARVE;
+        }
+        // (bedY - y)/scale: > 0 below the bed (solid), < 0 above it (carved to air up to the ceiling).
         double d = (rc.bedY - y) / GRADIENT_SCALE;
         if (d < MIN_VALUE) return MIN_VALUE;
         if (d > NO_CARVE) return NO_CARVE;
