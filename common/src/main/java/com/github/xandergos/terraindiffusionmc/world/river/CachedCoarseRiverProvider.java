@@ -135,6 +135,19 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * lower ground instead of holding flat and cliffing off.
      */
     private static final int LOCAL_SURFACE_RADIUS = 3;
+    /**
+     * Extra blocks the channel water is seated BELOW the smooth grade, per block of local RELIEF (the
+     * standard deviation of the fine surface over the {@link #FINE_SMOOTH_RADIUS} datum window). This makes
+     * a river INCISE into sloped/uneven ground (a cut-down channel) instead of perching on top of it -- a
+     * perched channel forces the post-gen foundation to build a STONE EMBANKMENT up to the water (user:
+     * "it just looks like it's straight lifting the terrain up"), so cutting down at the source removes the
+     * embankment. Relief is ~0 on flats (=> drop ~0 => NO over-incision and NO re-run of the round-10
+     * stair-step water-noise bug -- the datum stays the smooth box-average), and grows on slopes where the
+     * perch was worst. Only ever LOWERS the surface (a min), so the descent to the sea stays downhill.
+     */
+    private static final double VALLEY_BIAS = 1.5;
+    /** Cap on the relief-scaled valley incision, in blocks, so a cliff-edged datum window can't dig a chasm. */
+    private static final double VALLEY_MAX_DROP = 10.0;
 
     // --- River caves (bore through a mountain instead of open-cutting a canyon) ---
     /**
@@ -371,11 +384,19 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // NOT stamped onto the water -- and seat it RIVER_INCISION_BLOCKS below local grade so the
         // channel always sits IN the ground, contained by a small bank, instead of spilling. This only
         // ever LOWERS the surface (a min), so the descent to the sea stays downhill and no river is lifted.
-        int fineSurfaceY = (fineTile != null)
-                ? sampleFineSurfaceY(fineTile, blockX, blockZ, FINE_SMOOTH_RADIUS)
-                : UNKNOWN_SURFACE_Y;
+        FineStats fineStats = (fineTile != null)
+                ? sampleFineStats(fineTile, blockX, blockZ, FINE_SMOOTH_RADIUS)
+                : null;
+        int fineSurfaceY = (fineStats != null) ? fineStats.gradeY : UNKNOWN_SURFACE_Y;
         if (fineSurfaceY != UNKNOWN_SURFACE_Y) {
-            int seatedY = fineSurfaceY - RIVER_INCISION_BLOCKS;
+            // VALLEY INCISION (anti-perch / anti-"lift"): seat the channel below the smooth grade by a
+            // relief-scaled amount so where the ground has relief (slopes/dips) the river cuts DOWN into it
+            // -- an incised channel -- instead of perching on top and making the foundation build a stone
+            // embankment up to the water. relief ~0 on flats => no change (no over-incision, no round-10
+            // noise regression). Lowering the seat also RAISES roofHeight below, so a steep crossing is more
+            // likely to bore a cave (which the user loves) than open-cut a jagged canyon. Only ever LOWERS.
+            int valleyDrop = (int) Math.round(Math.min(VALLEY_MAX_DROP, VALLEY_BIAS * fineStats.relief));
+            int seatedY = fineSurfaceY - RIVER_INCISION_BLOCKS - valleyDrop;
             if (seatedY < waterSurfaceY) {
                 waterSurfaceY = seatedY;
             }
@@ -649,6 +670,60 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             return (int) Math.round((double) sum / (double) count);
         } catch (Exception e) {
             return UNKNOWN_SURFACE_Y; // never block worldgen on a probe failure
+        }
+    }
+
+    /** The smooth grade (box-average surface Y) plus the local relief (stdev of surface Y) over a window. */
+    private static final class FineStats {
+        final int gradeY;
+        final double relief;
+        FineStats(int gradeY, double relief) {
+            this.gradeY = gradeY;
+            this.relief = relief;
+        }
+    }
+
+    /**
+     * Box-average surface Y AND its relief (standard deviation) over a {@code radius}-block window of the
+     * already-fetched {@link FineTile}, in ONE pass. The average is the smooth water datum (as
+     * {@link #sampleFineSurfaceY}); the stdev is a cheap, smooth local-relief proxy (~0 on flats, larger on
+     * slopes) that drives the {@link #VALLEY_BIAS} valley incision. Returns {@code null} if the tile isn't
+     * ready. Same window the datum already used, so this costs no extra fetch -- just a sumSq accumulation.
+     */
+    private FineStats sampleFineStats(FineTile tile, int blockX, int blockZ, int radius) {
+        try {
+            LocalTerrainProvider.HeightmapData data = tile.data;
+            if (data.heightmap == null) {
+                return null;
+            }
+            int cx = blockX - tile.blockStartX;
+            int cz = blockZ - tile.blockStartZ;
+            int lx0 = Math.max(0, cx - radius);
+            int lx1 = Math.min(data.width - 1, cx + radius);
+            int lz0 = Math.max(0, cz - radius);
+            int lz1 = Math.min(data.height - 1, cz + radius);
+            long sum = 0L;
+            double sumSq = 0.0;
+            int count = 0;
+            for (int lz = lz0; lz <= lz1; lz++) {
+                for (int lx = lx0; lx <= lx1; lx++) {
+                    int y = HeightConverter.convertToMinecraftHeight(data.heightmap[lz][lx]);
+                    sum += y;
+                    sumSq += (double) y * (double) y;
+                    count++;
+                }
+            }
+            if (count == 0) {
+                return null;
+            }
+            double mean = (double) sum / (double) count;
+            double var = sumSq / (double) count - mean * mean;
+            if (var < 0.0) {
+                var = 0.0; // guard tiny negative from float round-off
+            }
+            return new FineStats((int) Math.round(mean), Math.sqrt(var));
+        } catch (Exception e) {
+            return null; // never block worldgen on a probe failure
         }
     }
 
