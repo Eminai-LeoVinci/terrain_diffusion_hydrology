@@ -168,6 +168,25 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * walls and a narrower water surface; lower for a wider, shallower-cupped channel.
      */
     private static final double CAVE_WALL_HEIGHT_FRAC = 0.55;
+
+    // --- Cave-mouth dome + carved-face erosion (round entrance/exit plugs; rough the cliff faces) ---
+    /**
+     * The cave-mouth dome (which rounds the vertical plug above an entrance/exit into an upside-down
+     * bowl) fades out as the bore roof thickens past the threshold by this many blocks. Small = the dome
+     * only opens the immediate mouth (thicker roof stays a closed tunnel, preserving the caves the user
+     * loves); large = more of the river's mountain crossing opens into a rounded valley.
+     */
+    private static final double DOME_OVER_FADE = 24.0;
+    /** The dome surface meets the cave opening this many blocks above the roof (a thin framing lip). */
+    private static final int DOME_RIM_LIP = 1;
+    /** Horizontal dome reach per block of plug height above the opening (bigger = a wider, gentler dome). */
+    private static final double DOME_REACH_PER_HEIGHT = 1.6;
+    /** Cap on the dome's horizontal reach, in blocks. */
+    private static final double DOME_MAX_REACH = 40.0;
+    /** Peak +/- erosion displacement of a carved cliff/dome face, in blocks (gouges/ledges, not a smooth slope). */
+    private static final double EROSION_DEPTH = 3.0;
+    /** Wall height (blocks) at which apron erosion reaches full strength -- short banks stay smooth, tall cliffs erode. */
+    private static final double EROSION_FULL_HEIGHT = 18.0;
     /**
      * Peak amplitude (blocks) of the per-column river-cave ceiling bump. The flat carve ceiling is
      * displaced up/down by a small noise field so the cavern roof reads pointy/round/tall instead of a
@@ -361,18 +380,46 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             double entranceFlare = TUNNEL_ENTRANCE_EXTRA * Math.exp(-over / TUNNEL_ENTRANCE_DECAY);
             double tunnelHalf = Math.min(TUNNEL_MAX_HALF_WIDTH,
                     TUNNEL_BASE_HALF_WIDTH + TUNNEL_WIDEN_PER_ROOF * over + entranceFlare);
-            if (s.distanceBlocks > tunnelHalf) {
-                return null; // outside the bore: solid mountain rock
-            }
+            // Roof Y (shared by the bore and the mouth dome): displace the otherwise-flat ceiling per
+            // column (pointy/round/tall), keep >= CEIL_MIN_ROOF rock above it (no skylights) and
+            // CEIL_MIN_HEADROOM air above the water. fineSurfaceY is known here (roofHeight > threshold).
             int clearance = (int) Math.round(Math.min((double) TUNNEL_MAX_CLEARANCE,
                     TUNNEL_BASE_CLEARANCE + TUNNEL_CLEARANCE_PER_ROOF * over));
-            // Shape the roof: displace the otherwise-flat ceiling per column (pointy/round/tall), but
-            // keep at least CEIL_MIN_ROOF of rock above it (no skylights yet) and CEIL_MIN_HEADROOM of
-            // air above the water. fineSurfaceY is known here (roofHeight > threshold implies it).
             int ceilY = waterSurfaceY + clearance + ceilingBump(blockX, blockZ);
             int maxCeilY = fineSurfaceY - CEIL_MIN_ROOF;
             if (ceilY > maxCeilY) ceilY = maxCeilY;
             if (ceilY < waterSurfaceY + CEIL_MIN_HEADROOM) ceilY = waterSurfaceY + CEIL_MIN_HEADROOM;
+
+            if (s.distanceBlocks > tunnelHalf) {
+                // CAVE-MOUTH DOME. Outside the bore the mountain face would be left as a vertical
+                // columnar plug (user: "make the cave entrances and exits hills shaped like an upside
+                // down bowl"). Where the roof is THIN -- near an entrance/exit, not deep under the
+                // mountain -- round that plug into a dome: an OPEN-SKY carve whose surface rises from the
+                // cave-opening height at the bore rim, along a convex dome-flank curve, up to the natural
+                // terrain, with erosion noise so the face isn't a smooth machined slope. Deep tunnels
+                // (thick roof) get no dome -> solid rock, so the cave interiors are preserved. The
+                // foundation pass biome-skins the result, so the plug becomes a grassy/snowy rounded hill.
+                double domeFade = 1.0 - over / DOME_OVER_FADE;     // 1 at a thin-roof mouth, 0 deep inside
+                if (domeFade <= 0.0) {
+                    return null; // deep under the mountain: solid rock, keep the cave roofed
+                }
+                int mouthY = ceilY + DOME_RIM_LIP;                 // dome meets the cave opening at the roof line
+                int domeHeight = fineSurfaceY - mouthY;            // plug height standing above the opening
+                if (domeHeight <= 0) {
+                    return null; // nothing protruding to round
+                }
+                double domeReach = Math.min(DOME_MAX_REACH, DOME_REACH_PER_HEIGHT * domeHeight) * domeFade;
+                double d = s.distanceBlocks - tunnelHalf;
+                if (d > domeReach) {
+                    return null; // beyond the dome: undisturbed natural terrain
+                }
+                double t = domeReach > 1e-6 ? d / domeReach : 1.0; // 0 at the bore rim, 1 at the dome edge
+                double domeProfile = 1.0 - (1.0 - t) * (1.0 - t);  // convex dome flank: steep at the rim, leveling out
+                int domeSurfaceY = mouthY + (int) Math.round(domeProfile * domeHeight
+                        + EROSION_DEPTH * erosionNoise(blockX, blockZ) * t); // erosion grows outward (clean rim)
+                return new RiverColumn(waterSurfaceY, domeSurfaceY); // OPEN-SKY dry rounded hill
+            }
+
             // Wide-U cross-section: ONE parabola for the solid floor across the whole bore -- deepest at
             // the centreline (a real water channel), rising smoothly to a cupping rim at the bore edge.
             // The water fills the bottom of the U implicitly (wherever the floor sits below the surface),
@@ -430,7 +477,9 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             }
             double u = bankReach > 1e-6 ? over / bankReach : 1.0;        // 0 at the waterline, 1 at apron top
             double climb = wallHeight + RIVER_INCISION_BLOCKS;           // rise from the water seat to terrain top
-            int rise = (int) Math.round(smoothstep01(u) * climb);       // eased: low lip -> steep belly -> round top
+            double erodeAmp = EROSION_DEPTH * Math.min(1.0, wallHeight / EROSION_FULL_HEIGHT); // tall cliffs erode, short banks stay smooth
+            int rise = (int) Math.round(smoothstep01(u) * climb
+                    + erodeAmp * erosionNoise(blockX, blockZ) * u);     // eased ramp + erosion (clean lip, rougher higher up)
             bedY = waterSurfaceY + Math.max(RIVER_INCISION_BLOCKS, rise); // keep a containing lip at the edge
         }
         // The water SURFACE is floored at sea level (above), but the BED is deliberately NOT clamped
@@ -544,6 +593,17 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         if (u <= 0.0) return 0.0;
         if (u >= 1.0) return 1.0;
         return u * u * (3.0 - 2.0 * u);
+    }
+
+    /** Mixed-wavelength deterministic erosion field in ~[-1, 1] -- block-scale gouges/ledges so a carved
+     *  cliff or dome face reads as eroded rock, not a smooth machined slope. */
+    private static double erosionNoise(int x, int z) {
+        double n = 0.5 * Math.sin(x * 0.21 + z * 0.13)
+                 + 0.3 * Math.sin(x * 0.43 - z * 0.29)
+                 + 0.2 * Math.sin(x * 0.81 + z * 0.61);
+        if (n < -1.0) n = -1.0;
+        if (n > 1.0) n = 1.0;
+        return n;
     }
 
     /**
