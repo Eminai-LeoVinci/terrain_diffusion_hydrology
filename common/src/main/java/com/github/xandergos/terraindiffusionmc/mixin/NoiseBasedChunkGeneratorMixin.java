@@ -2,6 +2,7 @@ package com.github.xandergos.terraindiffusionmc.mixin;
 
 import com.github.xandergos.terraindiffusionmc.world.TerrainDiffusionBiomeSource;
 import com.github.xandergos.terraindiffusionmc.world.TerrainDiffusionFluidPicker;
+import com.github.xandergos.terraindiffusionmc.world.TerrainDiffusionRiverFoundation;
 import com.github.xandergos.terraindiffusionmc.world.TerrainDiffusionSurfaceMaterialCleaner;
 import net.minecraft.core.Holder;
 import net.minecraft.world.level.StructureManager;
@@ -51,6 +52,8 @@ public abstract class NoiseBasedChunkGeneratorMixin {
                                                            CallbackInfo ci) {
         if (this.terrainDiffusion$usesTerrainDiffusionBiomeSource) {
             TerrainDiffusionSurfaceMaterialCleaner.cleanCaveSurfaceMaterial(chunk);
+            // Give native river beds a biome foundation + solid support so they never hole or float.
+            TerrainDiffusionRiverFoundation.apply(chunk);
         }
     }
 
