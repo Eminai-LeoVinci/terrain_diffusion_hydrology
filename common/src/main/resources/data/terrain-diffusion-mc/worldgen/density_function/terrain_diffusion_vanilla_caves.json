@@ -45,7 +45,7 @@
                 "type": "minecraft:add",
                 "argument1": {
                   "type": "minecraft:mul",
-                  "argument1": 2.5,
+                  "argument1": 3.5,
                   "argument2": {
                     "type": "minecraft:square",
                     "argument": {

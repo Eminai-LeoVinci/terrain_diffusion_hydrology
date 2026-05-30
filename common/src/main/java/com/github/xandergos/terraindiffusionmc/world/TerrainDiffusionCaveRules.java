@@ -10,7 +10,9 @@ import com.github.xandergos.terraindiffusionmc.biome.BiomePalette;
  * reported far enough below the generated surface, where visible cave interiors should use the vanilla cave-biome family.</p>
  */
 public final class TerrainDiffusionCaveRules {
-    private static final int SURFACE_MARGIN = 10;
+    // Cave biomes only apply this far below the local surface. Kept deep so shallow cave mouths and
+    // river-cut banks read as plain regional stone instead of moss/dripstone.
+    private static final int SURFACE_MARGIN = 28;
     private static final int CAVE_BIOME_MAX_Y = 320;
     private static final int DEEP_DARK_MAX_Y = -28;
 
@@ -54,13 +56,13 @@ public final class TerrainDiffusionCaveRules {
         // mostly dripstone. Neutral terrain gets occasional lush patches so plains do not become
         // nothing but dripstone.
         if (y >= -48 && y <= CAVE_BIOME_MAX_Y) {
-            double lushThreshold = 0.63;
+            double lushThreshold = 0.72;
             if (isLushSurface(surfaceBiome)) {
-                lushThreshold = 0.46;
+                lushThreshold = 0.55;
             } else if (isMoistTemperateSurface(surfaceBiome)) {
-                lushThreshold = 0.53;
+                lushThreshold = 0.62;
             } else if (isNeutralLushCandidate(surfaceBiome)) {
-                lushThreshold = 0.59;
+                lushThreshold = 0.68;
             }
 
             if (isDrySurface(surfaceBiome)) {
@@ -91,16 +93,22 @@ public final class TerrainDiffusionCaveRules {
         // regional cave there would leak snowy_plains / frozen_peaks ambiance underground, which the
         // original author specifically wanted to avoid. Everywhere else the regional surface biome
         // already shows through as an ordinary cave (vanilla-like underground variety).
+        double dripPatch = 0.6 * valueNoise2d01(x, z, 144, 0x2C7A_9E11)
+                + 0.4 * valueNoise2d01(x, z, 60, 0x71E5_3B0D);
         if (isDrySurface(surfaceBiome)) {
-            double dripPatch = 0.6 * valueNoise2d01(x, z, 144, 0x2C7A_9E11)
-                    + 0.4 * valueNoise2d01(x, z, 60, 0x71E5_3B0D);
-            if (dripPatch > 0.45) {
+            // Patchy dripstone on dry surfaces; raised threshold so regional stone shows through more.
+            if (dripPatch > 0.58) {
                 return BiomePalette.DRIPSTONE_CAVES;
             }
             return surfaceBiome;
         }
         if (isFrozenSurface(surfaceBiome) || isStonySurface(surfaceBiome)) {
-            return BiomePalette.DRIPSTONE_CAVES;
+            // No longer wall-to-wall. Keep mostly dripstone so snowy/peak ambiance does not leak
+            // underground, but let regional stone break it up.
+            if (dripPatch > 0.40) {
+                return BiomePalette.DRIPSTONE_CAVES;
+            }
+            return surfaceBiome;
         }
         return surfaceBiome;
     }
