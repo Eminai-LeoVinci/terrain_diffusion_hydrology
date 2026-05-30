@@ -86,8 +86,13 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final double FEATHER_PER_WALL_BLOCK = 0.6;
     /** Concavity of the bank apron: &gt;1 = gentle near the water, curving up into the hillside (no flat ramp). */
     private static final double BANK_PROFILE_EXP = 1.7;
-    /** Peak +/- wobble of the apron's outer edge, in blocks, so the bank top isn't a machined line. */
-    private static final double BANK_EDGE_VARIATION = 6.0;
+    /**
+     * Peak +/- wobble of the apron's outer edge, in blocks. Drives how far the bank/cliff face advances
+     * and recedes ALONG the river (so a cliff "regresses backwards/forwards" instead of reading as one
+     * flat wall). The wobble field ({@link #bankEdgeNoise}) is long-wavelength, so this is a smooth
+     * in/out undulation, not a jagged edge. Raise for a more broken, natural cliff line.
+     */
+    private static final double BANK_EDGE_VARIATION = 10.0;
     /** Fallback wall height (blocks) used to size the apron when the fine surface isn't sampled yet. */
     private static final int BANK_DEFAULT_WALL = 8;
     /** Water surface sits this many blocks below the coarse terrain elevation. Primary anti-flood knob. */
@@ -487,10 +492,15 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         }
     }
 
-    /** Small deterministic value in [-1, 1] used to wobble the feathered-bank edge so it isn't machined. */
+    /**
+     * Smooth deterministic value in [-1, 1] that makes the bank/cliff face undulate in and out along the
+     * river. Long wavelengths (~110-185 blocks) so the wall advances and recedes in broad, smooth sweeps
+     * (user: "let the wall regress backwards or forwards, not flat... a bit more smoothing") rather than
+     * the short jagged wobble it had before.
+     */
     private static double bankEdgeNoise(int x, int z) {
-        double m = 0.5 * Math.sin(x * 0.0807 + z * 0.0531)
-                 + 0.5 * Math.sin(x * 0.1313 - z * 0.1097);
+        double m = 0.6 * Math.sin(x * 0.034 + z * 0.027)
+                 + 0.4 * Math.sin(x * 0.058 - z * 0.041);
         if (m < -1.0) m = -1.0;
         if (m > 1.0) m = 1.0;
         return m;
