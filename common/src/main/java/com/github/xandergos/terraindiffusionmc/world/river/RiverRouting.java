@@ -60,6 +60,21 @@ public final class RiverRouting {
     /** {@link #distToOcean} sentinel: this cell's downstream path does not reach the sea in-region. */
     private static final float OCEAN_DIST_UNKNOWN = -1f;
 
+    // --- Meander (winding centreline) ---
+    /** Peak lateral swing of the centreline away from the straight node-to-node line, in blocks. */
+    private static final double MEANDER_MAX_BLOCKS = 64.0;
+    /**
+     * Flow-distance to the sea (blocks) at/above which meander reaches FULL amplitude. It tapers
+     * smoothly to straight (0) at the coast, so rivers wind most at their high headwaters and
+     * straighten out as the land flattens toward the ocean mouth (user-requested gradient).
+     */
+    private static final double MEANDER_FULL_DIST_BLOCKS = 1200.0;
+    /** Meander field wavenumbers (rad/block) at mixed orientations -> organic, non-grid-aligned winding. */
+    private static final double MEANDER_K1 = 2.0 * Math.PI / 184.0;
+    private static final double MEANDER_K2 = 2.0 * Math.PI / 213.0;
+    private static final double MEANDER_K3 = 2.0 * Math.PI / 149.0;
+    private static final double MEANDER_K4 = 2.0 * Math.PI / 167.0;
+
     private final int rows;
     private final int cols;
     private final int cellSize;
@@ -310,7 +325,8 @@ public final class RiverRouting {
                 double bx = nodeWorldX(dr, dc);
                 double bz = nodeWorldZ(dr, dc);
 
-                double[] proj = projectToSegment(worldX, worldZ, ax, az, bx, bz);
+                double[] proj = projectToMeanderedSegment(worldX, worldZ, ax, az, bx, bz,
+                        distToOcean[i], distToOcean[d]);
                 double dist = proj[0];
                 double t = proj[1];
 
@@ -347,6 +363,86 @@ public final class RiverRouting {
 
     private static double lerp(double a, double b, double t) {
         return a + (b - a) * t;
+    }
+
+    private static double smoothstep(double edge0, double edge1, double v) {
+        if (edge1 <= edge0) {
+            return v >= edge1 ? 1.0 : 0.0;
+        }
+        double t = (v - edge0) / (edge1 - edge0);
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        return t * t * (3.0 - 2.0 * t);
+    }
+
+    /**
+     * Smooth, world-continuous meander field in roughly [-1, 1]: a small sum of sines at mixed
+     * orientations so the centreline snakes organically rather than grid-aligned. Because it is a
+     * pure function of world position, two segments sharing a node evaluate it identically there, so
+     * the meandered polyline stays continuous across nodes (no gaps between consecutive river edges).
+     */
+    private double meanderNoise(double x, double z) {
+        double p1 = (seed & 0xFFFFL) * 0.000183;
+        double p2 = ((seed >>> 16) & 0xFFFFL) * 0.000211;
+        double m = 0.62 * Math.sin(x * MEANDER_K1 + z * MEANDER_K2 + p1)
+                 + 0.38 * Math.sin(x * MEANDER_K3 - z * MEANDER_K4 + p2);
+        if (m < -1.0) m = -1.0;
+        if (m > 1.0) m = 1.0;
+        return m;
+    }
+
+    /**
+     * Project a column onto the MEANDERED centreline of a segment a-&gt;b. The straight node-to-node
+     * line is displaced sideways by {@link #meanderNoise} (amplitude tapering to 0 near the sea via
+     * the endpoints' flow-distance), subdivided into a short polyline, and the column is projected
+     * onto the nearest sub-segment.
+     *
+     * @return {distance-in-blocks, t} where t in [0,1] is the position ALONG THE ORIGINAL straight
+     *         segment, so the caller's elevation / ocean-distance lerps stay monotonic downstream
+     *         (the lateral meander never changes a column's downstream elevation, only its sideways
+     *         position) and the river still always flows downhill to the sea.
+     */
+    private double[] projectToMeanderedSegment(double px, double pz,
+                                               double ax, double az, double bx, double bz,
+                                               double diOcean, double ddOcean) {
+        double vx = bx - ax;
+        double vz = bz - az;
+        double len = Math.sqrt(vx * vx + vz * vz);
+        if (len <= 1e-6) {
+            return projectToSegment(px, pz, ax, az, bx, bz);
+        }
+        double ux = vx / len, uz = vz / len; // unit along flow
+        double perpx = -uz, perpz = ux;      // left-hand perpendicular
+        int steps = (int) Math.round(len / 64.0);
+        if (steps < 6) steps = 6;
+        if (steps > 16) steps = 16;
+
+        double bestDist = Double.MAX_VALUE;
+        double bestT = 0.0;
+        double prevX = 0.0, prevZ = 0.0, prevT = 0.0;
+        for (int k = 0; k <= steps; k++) {
+            double t = (double) k / steps;
+            double cxBase = ax + vx * t;
+            double czBase = az + vz * t;
+            double d2s = (diOcean < 0.0 || ddOcean < 0.0)
+                    ? MEANDER_FULL_DIST_BLOCKS // unknown distance-to-sea: treat as far inland -> full wind
+                    : lerp(diOcean, ddOcean, t);
+            double amp = MEANDER_MAX_BLOCKS * smoothstep(0.0, MEANDER_FULL_DIST_BLOCKS, d2s);
+            double off = amp * meanderNoise(cxBase, czBase);
+            double cx = cxBase + perpx * off;
+            double cz = czBase + perpz * off;
+            if (k > 0) {
+                double[] sub = projectToSegment(px, pz, prevX, prevZ, cx, cz);
+                if (sub[0] < bestDist) {
+                    bestDist = sub[0];
+                    bestT = lerp(prevT, t, sub[1]);
+                }
+            }
+            prevX = cx;
+            prevZ = cz;
+            prevT = t;
+        }
+        return new double[] { bestDist, bestT };
     }
 
     // --- Introspection helpers (used by the offline self-test) ---
