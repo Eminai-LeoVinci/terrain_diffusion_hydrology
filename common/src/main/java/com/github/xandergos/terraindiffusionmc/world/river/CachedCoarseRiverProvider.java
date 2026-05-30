@@ -81,10 +81,10 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     /** Superseded by the height-scaled feather below; kept as a reference knob (no longer read). */
     private static final double BANK_TAPER_SLOPE = 0.35;
     /** Max feathered-bank reach beyond the water half-width, in blocks (tall cuts get the widest apron). */
-    private static final double BANK_TAPER_MAX_BLOCKS = 50.0;
-    /** Extra apron reach per block of wall height -- taller cuts feather WIDER so they never cliff. */
-    private static final double FEATHER_PER_WALL_BLOCK = 0.6;
-    /** Concavity of the bank apron: &gt;1 = gentle near the water, curving up into the hillside (no flat ramp). */
+    private static final double BANK_TAPER_MAX_BLOCKS = 64.0;
+    /** Extra apron reach per block of wall height -- taller cuts feather WIDER so they round over, never cliff. */
+    private static final double FEATHER_PER_WALL_BLOCK = 1.0;
+    /** Superseded by the smoothstep apron profile (rounds over at the hilltop); kept as a reference knob. */
     private static final double BANK_PROFILE_EXP = 1.7;
     /**
      * Peak +/- wobble of the apron's outer edge, in blocks. Drives how far the bank/cliff face advances
@@ -129,22 +129,45 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * biggest mountains; lower to bore through more modest ridges.
      */
     private static final int TUNNEL_ROOF_THRESHOLD = 24;
-    /** Tunnel half-width at the entrance, in blocks (the full bore is ~2x this). */
-    private static final double TUNNEL_BASE_HALF_WIDTH = 5.0;
+    /** Tunnel half-width just inside the entrance, in blocks (the full bore is ~2x this). */
+    private static final double TUNNEL_BASE_HALF_WIDTH = 6.0;
     /** Extra tunnel half-width per block of roof above the threshold -- wider deeper into the mountain. */
-    private static final double TUNNEL_WIDEN_PER_ROOF = 0.12;
+    private static final double TUNNEL_WIDEN_PER_ROOF = 0.14;
     /** Cap on tunnel half-width (chamber width). */
-    private static final double TUNNEL_MAX_HALF_WIDTH = 9.0;
+    private static final double TUNNEL_MAX_HALF_WIDTH = 12.0;
+    /**
+     * Extra bore half-width right at the cave MOUTH, in blocks, decaying inward over
+     * {@link #TUNNEL_ENTRANCE_DECAY} blocks of roof. Without it the bore is narrowest exactly where the
+     * wide open cut hands off to it, punching a sudden small hole in the hillside; this opens the mouth
+     * so the entrance reads as a real cave opening that narrows inward (user: "cave entrances need work").
+     */
+    private static final double TUNNEL_ENTRANCE_EXTRA = 4.0;
+    /** Roof-height scale (blocks) over which the mouth's entrance flare decays to nothing inside the hill. */
+    private static final double TUNNEL_ENTRANCE_DECAY = 12.0;
     /** Air headroom carved above the water surface at the entrance, in blocks. */
     private static final int TUNNEL_BASE_CLEARANCE = 6;
     /** Extra headroom per block of roof above the threshold -- taller cavern deeper in. */
     private static final double TUNNEL_CLEARANCE_PER_ROOF = 0.18;
     /** Cap on tunnel headroom, in blocks. */
     private static final int TUNNEL_MAX_CLEARANCE = 16;
-    /** Width of the dry rock rim between the tunnel water and its wall, in blocks. */
+    /** Superseded by the wide-U cave cross-section below; kept as a reference knob (no longer read). */
     private static final double TUNNEL_LEDGE_BLOCKS = 2.0;
-    /** Height the dry rim sits above the water surface, in blocks (keeps the rim out of the water). */
+    /** Superseded by the wide-U cave cross-section below; kept as a reference knob (no longer read). */
     private static final int TUNNEL_RIM_RISE = 3;
+    /**
+     * River-cave channel is a single wide-U parabola across the whole bore: deepest at the centreline (a
+     * real water channel), rising smoothly to a cupping rim at the bore edge (user: "a wide U shaped
+     * terrain holding the water, not flat side walls"). This sets the bowl power: 2 = a parabola; higher
+     * = a flatter floor with steeper side walls.
+     */
+    private static final double CAVE_WALL_EXP = 2.0;
+    /**
+     * The U rim sits this fraction of the water-to-roof headroom ABOVE the water at the bore edge,
+     * leaving open air above it -- a visible cupping trough, not a sealed pipe. The water-surface width
+     * follows implicitly (where the parabola crosses the waterline). Raise for taller, more enclosing
+     * walls and a narrower water surface; lower for a wider, shallower-cupped channel.
+     */
+    private static final double CAVE_WALL_HEIGHT_FRAC = 0.55;
     /**
      * Peak amplitude (blocks) of the per-column river-cave ceiling bump. The flat carve ceiling is
      * displaced up/down by a small noise field so the cavern roof reads pointy/round/tall instead of a
@@ -325,13 +348,19 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // RIVER CAVE (bore through a mountain). When the smoothed fine terrain looms far above the
         // coarse-driven water surface, the coarse routing ran the river under a mountain the coarse map
         // didn't resolve. Open-cutting it makes the giant canyon/cliffs the user dislikes; instead carve
-        // a TUBE around the water and leave the rock above as a roof (ceilY), so the river runs THROUGH
-        // the mountain. The bore widens and heightens deeper in (higher roof) into a chamber, with a dry
-        // rock rim beside the water. Columns outside the bore return null -> solid mountain rock.
+        // a wide-U TUBE around the water and leave the rock above as a roof (ceilY), so the river runs
+        // THROUGH the mountain. The bore opens at the mouth (entrance flare), then widens/heightens
+        // deeper in (higher roof) into a chamber. The channel CROSS-SECTION is a broad U: a central
+        // water core, then a solid floor that climbs a parabola up toward the roof on each side, cupping
+        // the water (user: "a wide U shaped terrain holding the water, not flat side walls"). Where a
+        // pre-existing cavern carved that rock away, the post-gen foundation pass rebuilds the U wall
+        // solid. Columns outside the bore return null -> solid mountain rock.
         int roofHeight = (fineSurfaceY != UNKNOWN_SURFACE_Y) ? (fineSurfaceY - waterSurfaceY) : 0;
         if (roofHeight > TUNNEL_ROOF_THRESHOLD) {
             double over = roofHeight - TUNNEL_ROOF_THRESHOLD;
-            double tunnelHalf = Math.min(TUNNEL_MAX_HALF_WIDTH, TUNNEL_BASE_HALF_WIDTH + TUNNEL_WIDEN_PER_ROOF * over);
+            double entranceFlare = TUNNEL_ENTRANCE_EXTRA * Math.exp(-over / TUNNEL_ENTRANCE_DECAY);
+            double tunnelHalf = Math.min(TUNNEL_MAX_HALF_WIDTH,
+                    TUNNEL_BASE_HALF_WIDTH + TUNNEL_WIDEN_PER_ROOF * over + entranceFlare);
             if (s.distanceBlocks > tunnelHalf) {
                 return null; // outside the bore: solid mountain rock
             }
@@ -344,15 +373,17 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             int maxCeilY = fineSurfaceY - CEIL_MIN_ROOF;
             if (ceilY > maxCeilY) ceilY = maxCeilY;
             if (ceilY < waterSurfaceY + CEIL_MIN_HEADROOM) ceilY = waterSurfaceY + CEIL_MIN_HEADROOM;
-            double waterHalf = Math.max(halfWidth, tunnelHalf - TUNNEL_LEDGE_BLOCKS);
-            int caveBedY;
-            if (s.distanceBlocks <= waterHalf) {
-                double frac = s.distanceBlocks / waterHalf;
-                int depthBlocks = (int) Math.round(MAX_CHANNEL_DEPTH_BLOCKS * (1.0 - frac * frac));
-                caveBedY = waterSurfaceY - Math.max(0, depthBlocks);
-            } else {
-                caveBedY = waterSurfaceY + TUNNEL_RIM_RISE; // dry rock rim against the tunnel wall
-            }
+            // Wide-U cross-section: ONE parabola for the solid floor across the whole bore -- deepest at
+            // the centreline (a real water channel), rising smoothly to a cupping rim at the bore edge.
+            // The water fills the bottom of the U implicitly (wherever the floor sits below the surface),
+            // so the channel is held by a broad bowl rather than boxed by vertical walls. (The foundation
+            // pass rebuilds this floor solid where a pre-existing cavern carved it away.)
+            int headroom = ceilY - waterSurfaceY;
+            int wallRise = Math.max(2, (int) Math.round(headroom * CAVE_WALL_HEIGHT_FRAC)); // rim height above water
+            double frac = tunnelHalf > 1e-6 ? s.distanceBlocks / tunnelHalf : 1.0;          // 0 centre, 1 bore edge
+            double bowl = -MAX_CHANNEL_DEPTH_BLOCKS
+                    + Math.pow(frac, CAVE_WALL_EXP) * (MAX_CHANNEL_DEPTH_BLOCKS + wallRise);
+            int caveBedY = waterSurfaceY + (int) Math.round(bowl);
             return new RiverColumn(waterSurfaceY, caveBedY, ceilY);
         }
 
@@ -381,13 +412,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             int depthBlocks = (int) Math.round(effDepth * (1.0 - frac * frac));
             bedY = waterSurfaceY - Math.max(0, depthBlocks);
         } else {
-            // FEATHERED NATURAL BANK. The apron REACH scales with the local wall height, so a tall cut
-            // gets a much WIDER, gentler bank instead of a flat vertical cliff (user: "feather the cliffs
-            // to accommodate, make cliffs less flat and boring"); the profile is an eased CONCAVE curve
-            // (a natural half-arch apron), not a straight ramp; and the outer edge wobbles a little so it
-            // isn't a machined line. It rises from a small containing lip at the waterline up toward the
-            // terrain top. The carve self-limits via min(terrain), so only over-steep ground is shaved.
-            // (Walls taller than TUNNEL_ROOF_THRESHOLD never reach here -- those bore a cave instead.)
+            // FEATHERED NATURAL BANK -- a "hobbit-hole" round-over, not a flat wall. The apron REACH
+            // scales with the local wall height, so a tall cut gets a much WIDER bank; the profile is a
+            // SMOOTHSTEP (ease-in-ease-out), so it leaves a low lip at the waterline, steepens through the
+            // belly, then ROUNDS OVER as it meets the hilltop instead of cliffing at the top (user: "that
+            // beautiful gradual taper for the cliffs... think almost hobbit hole like"); and the outer
+            // edge wobbles a little so it isn't a machined line. The carve self-limits via min(terrain),
+            // so only over-steep ground is shaved. (Walls taller than TUNNEL_ROOF_THRESHOLD never reach
+            // here -- those bore a cave instead.)
             int wallHeight = (fineSurfaceY != UNKNOWN_SURFACE_Y)
                     ? Math.max(0, fineSurfaceY - waterSurfaceY) : BANK_DEFAULT_WALL;
             double bankReach = Math.min(BANK_TAPER_MAX_BLOCKS, BANK_TAPER_BLOCKS + FEATHER_PER_WALL_BLOCK * wallHeight)
@@ -398,7 +430,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             }
             double u = bankReach > 1e-6 ? over / bankReach : 1.0;        // 0 at the waterline, 1 at apron top
             double climb = wallHeight + RIVER_INCISION_BLOCKS;           // rise from the water seat to terrain top
-            int rise = (int) Math.round(Math.pow(u, BANK_PROFILE_EXP) * climb);
+            int rise = (int) Math.round(smoothstep01(u) * climb);       // eased: low lip -> steep belly -> round top
             bedY = waterSurfaceY + Math.max(RIVER_INCISION_BLOCKS, rise); // keep a containing lip at the edge
         }
         // The water SURFACE is floored at sea level (above), but the BED is deliberately NOT clamped
@@ -504,6 +536,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         if (m < -1.0) m = -1.0;
         if (m > 1.0) m = 1.0;
         return m;
+    }
+
+    /** Smoothstep on [0,1] (ease-in-ease-out): hits 0 and 1 with zero slope, so the apron leaves a flat
+     *  lip at the waterline and rounds over flat into the hilltop instead of cliffing at either end. */
+    private static double smoothstep01(double u) {
+        if (u <= 0.0) return 0.0;
+        if (u >= 1.0) return 1.0;
+        return u * u * (3.0 - 2.0 * u);
     }
 
     /**
