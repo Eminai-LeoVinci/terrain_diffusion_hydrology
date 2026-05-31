@@ -316,12 +316,27 @@ public final class RiverRouting {
         return originZ + r * (double) cellSize + jitter(r, c, 0x85EB) * cellSize * 0.34;
     }
 
-    /** Deterministic value in [-1, 1] from cell coords + a salt, seeded by the world seed. */
+    /**
+     * Deterministic value in [-1, 1] for the node at grid cell {@code (r, c)}, seeded by the world seed.
+     *
+     * <p><b>Continental routing (Phase 2b) — world-anchored.</b> The jitter is keyed on the cell's
+     * ABSOLUTE world coordinates, not the grid-local {@code (r, c)}. A region's grid origin moves with
+     * the region index and the halo, so the SAME world cell used to land at a DIFFERENT {@code (r, c)} in
+     * two overlapping regions and therefore got a DIFFERENT jitter on each side of a seam — the river
+     * centreline resumed at a sub-cell offset across region boundaries (the documented "river resumes a
+     * chunk over" artefact), and any change to {@code REGION_CELLS}/{@code HALO_CELLS} reshuffled every
+     * node in the world. Because {@code originX}/{@code originZ} are exact multiples of {@code cellSize}
+     * (a whole number of cells), {@code origin/cellSize} recovers the cell's absolute index; keying the
+     * hash off that makes node positions a pure function of (world cell, seed). Overlapping regions now
+     * agree exactly, seams line up, and the region/halo tiling is free to change without moving rivers.</p>
+     */
     private double jitter(int r, int c, int salt) {
+        long ac = (long) (originX / cellSize) + c; // absolute cell column (X), region/halo-invariant
+        long ar = (long) (originZ / cellSize) + r; // absolute cell row (Z)
         long h = seed ^ (salt * 0x9E3779B97F4A7C15L);
-        h ^= (long) r * 0xC2B2AE3D27D4EB4FL;
+        h ^= ar * 0xC2B2AE3D27D4EB4FL;
         h = Long.rotateLeft(h, 27);
-        h ^= (long) c * 0x165667B19E3779F9L;
+        h ^= ac * 0x165667B19E3779F9L;
         h ^= h >>> 33;
         h *= 0xFF51AFD7ED558CCDL;
         h ^= h >>> 29;
