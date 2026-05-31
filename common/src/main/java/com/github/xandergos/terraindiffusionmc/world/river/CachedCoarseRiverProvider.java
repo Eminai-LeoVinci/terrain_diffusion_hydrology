@@ -256,6 +256,17 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      */
     private static final double LON_MAX_REACH = 48.0;
     /**
+     * ENTRANCE TAPER zone, in blocks along the flow. Within this distance of a true opening the river is
+     * kept OPEN -- handed to the feathered open-cut apron instead of bored -- so a cave entrance/exit ramps
+     * its banks down to the water over a short run rather than rearing up as a vertical face on the flow
+     * axis (the dome only ever feathered the LATERAL flanks, never the head-on mouth face). Kept short so
+     * the buried middle of any longer corridor still bores and stays roofed/invisible on the map (user:
+     * "its okay for 10-15 blocks or so to allow the cliff entrances to smooth out to the rivers side").
+     * Raise for a longer open approach (watch the map for short ridges notching open); lower to tuck mouths
+     * tighter. Resolved at {@link #MOUTH_PROBE_STEP}-block granularity by {@link #mouthDistanceBlocks}.
+     */
+    private static final double MOUTH_OPEN_ZONE = 14.0;
+    /**
      * The longitudinal reach is realised by probing the centreline UP/DOWNSTREAM along the flow tangent
      * for the nearest point whose (smoothed fine) roof drops to <= {@link #TUNNEL_ROOF_THRESHOLD} (the
      * true opening); that distance is the crater's longitudinal axis (0 AT the opening). The probe walks
@@ -502,6 +513,18 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 }
             }
             if (centreRoof > TUNNEL_ROOF_THRESHOLD) {
+            // ENTRANCE TAPER (user: "when the river is entering a cave ... allow 10-15 blocks or so to
+            // allow the cliff entrances to smooth out to the rivers side"). The bore roofs the channel as
+            // soon as the centreline roof clears the threshold, leaving the rock above the mouth standing
+            // as a vertical face along the FLOW AXIS -- the dome only ever feathered the LATERAL flanks
+            // (dist > tunnelHalf), never the head-on entrance face over the channel itself. So within a
+            // short run of a true opening, keep the river OPEN: fall through to the feathered open-cut
+            // apron below, which ramps the banks down to the water (the side treatment the user is happy
+            // with). Only the buried middle of a longer corridor -- a mouth farther than MOUTH_OPEN_ZONE
+            // both up- and downstream -- bores, so it stays roofed and invisible on the map. mouthLon is
+            // reused as the dome's longitudinal axis below, so this costs one probe, not two.
+            double mouthLon = mouthDistanceBlocks(s.nearestX, s.nearestZ, s.tangentX, s.tangentZ, waterSurfaceY);
+            if (mouthLon >= MOUTH_OPEN_ZONE) {
             double over = centreRoof - TUNNEL_ROOF_THRESHOLD;
             double entranceFlare = TUNNEL_ENTRANCE_EXTRA * Math.exp(-over / TUNNEL_ENTRANCE_DECAY);
             double tunnelHalf = Math.min(TUNNEL_MAX_HALF_WIDTH,
@@ -550,7 +573,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                     return null; // beyond the lateral flank: natural terrain (cheap prune before the probe)
                 }
                 double reachLon = Math.min(LON_MAX_REACH, DOME_REACH_PER_HEIGHT * domeHeight);
-                double dLon = mouthDistanceBlocks(s.nearestX, s.nearestZ, s.tangentX, s.tangentZ, waterSurfaceY);
+                double dLon = mouthLon; // reuse the entrance-zone probe (identical args) -- one probe, not two
                 double nx = reachLat > 1e-6 ? dLat / reachLat : 1.0;
                 double nz = reachLon > 1e-6 ? dLon / reachLon : 1.0;
                 double t = Math.sqrt(nx * nx + nz * nz);           // elliptical distance: 1 on the feathered rim
@@ -576,6 +599,9 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                     + Math.pow(frac, CAVE_WALL_EXP) * (MAX_CHANNEL_DEPTH_BLOCKS + wallRise);
             int caveBedY = waterSurfaceY + (int) Math.round(bowl);
             return new RiverColumn(waterSurfaceY, caveBedY, ceilY);
+            }
+            // else (mouthLon < MOUTH_OPEN_ZONE): inside a cave's entrance zone -> fall through to the
+            // open-cut apron so the mouth cliff ramps down to the water instead of boring under a wall.
             }
             // Open river with a tall bank beside it (centre roof <= threshold): fall through to the open-cut
             // apron below, so the bank feathers into a slope instead of being left as a vertical wall.
@@ -620,7 +646,8 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             //     without spilling it, so taper the perch into a gentle grassy RAMP from the lip down to the
             //     local ground (a graded fill the foundation skins + supports), instead of leaving the support
             //     pass to fill the perch with a vertical stone embankment (the cliff the river used to "ride").
-            // (Walls taller than TUNNEL_ROOF_THRESHOLD never reach here -- those bore a cave instead.)
+            // (Walls taller than TUNNEL_ROOF_THRESHOLD reach here only within a cave's entrance zone -- the
+            // MOUTH_OPEN_ZONE fall-through above keeps the mouth open so it feathers; elsewhere they bore.)
             int localSurfaceY = (fineTile != null)
                     ? sampleFineSurfaceY(fineTile, blockX, blockZ, LOCAL_SURFACE_RADIUS)
                     : UNKNOWN_SURFACE_Y;
