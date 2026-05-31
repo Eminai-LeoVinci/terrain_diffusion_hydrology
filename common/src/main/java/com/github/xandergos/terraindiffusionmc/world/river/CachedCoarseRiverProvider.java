@@ -6,6 +6,7 @@ import com.github.xandergos.terraindiffusionmc.infinitetensor.FloatTensor;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider;
 import com.github.xandergos.terraindiffusionmc.pipeline.WorldPipelineModelConfig;
 import com.github.xandergos.terraindiffusionmc.world.HeightConverter;
+import com.github.xandergos.terraindiffusionmc.world.WorldScaleManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -70,14 +71,27 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     // --- River-network tuning (calibration knobs; expect in-game iteration) ---
     /** Drainage accumulation (in cells) an edge needs before it counts as a river. Lower = more rivers. */
     private static final double RIVER_THRESHOLD = 40.0;
+    /**
+     * Source-altitude clip: rivers only exist at/below this block-Y, so a river descending from a peak
+     * "turns on" only once it drops to this medium-altitude band and slithers down to the sea -- it never
+     * starts up in the mountains (user: "basic medium rivers that travel from medium world scale altitude").
+     * Expressed in block-Y (intuitive to tune; sea level = 63) and converted to coarse metres for the
+     * routing via the model resolution in the constructor. Lower = rivers begin nearer the lowlands; raise
+     * to let them start higher. Above this band there is simply no river (no high-mountain headwater cuts).
+     */
+    private static final int SOURCE_MAX_BLOCK_Y = 120;
     /** Smallest-stream half-width, in blocks. */
     private static final double BASE_HALF_WIDTH = 3.0;
     /** Blocks of half-width added per sqrt(accumulation) — big rivers get wider. */
     private static final double WIDTH_PER_SQRT_FLOW = 0.8;
     /** Deepest carve below the water surface, at the channel centreline (tapers to 0 at the banks). */
     private static final int MAX_CHANNEL_DEPTH_BLOCKS = 6;
-    /** Base feathered-bank reach beyond the water half-width, in blocks (widened further for tall cuts). */
-    private static final double BANK_TAPER_BLOCKS = 34.0;
+    /** Base feathered-bank reach beyond the water half-width, in blocks (widened further for tall cuts).
+     *  Tightened 34 -> 16 so the natural terrain comes CLOSER to the river's sides instead of holding a wide
+     *  flat shelf (user: "the sides of the rivers are too flat... let the taper for the terrain be closer to
+     *  the sides of the river"). The smoothstep apron still leaves a flat lip + rounds into the ground (no
+     *  vertical stone), just over a shorter run. Raise if banks ever cliff; lower to hug the water tighter. */
+    private static final double BANK_TAPER_BLOCKS = 16.0;
     /** Superseded by the height-scaled feather below; kept as a reference knob (no longer read). */
     private static final double BANK_TAPER_SLOPE = 0.35;
     /**
@@ -92,8 +106,8 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * valley. {@link #DOME_MAX_REACH} tracks this so a cave-mouth flank feathers over the same span.
      */
     private static final double BANK_TAPER_MAX_BLOCKS = 176.0;
-    /** Extra UPHILL-CUT apron reach per block of wall height -- taller cuts feather much WIDER so they round over into a gentle slope, never a wall. */
-    private static final double FEATHER_PER_WALL_BLOCK = 2.2;
+    /** Extra UPHILL-CUT apron reach per block of wall height -- taller cuts feather much WIDER so they round over into a gentle slope, never a wall. Nudged 2.2 -> 1.8 to bring terrain closer alongside the tighter base reach (still a grassy slope). */
+    private static final double FEATHER_PER_WALL_BLOCK = 1.8;
     /** Superseded by the smoothstep apron profile (rounds over at the hilltop); kept as a reference knob. */
     private static final double BANK_PROFILE_EXP = 1.7;
     /**
@@ -125,7 +139,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      *       perch deeper than ~{@code (cap-base)/run} tapers grassy-but-steeper rather than building an
      *       ever-wider plateau. Raise for gentler tall perches (watch fill volume + perf), lower to tuck it.
      */
-    private static final double TALUS_BASE_BLOCKS = 8.0;
+    private static final double TALUS_BASE_BLOCKS = 6.0; // tightened 8 -> 6 to match the closer uphill apron
     private static final double TALUS_RUN_PER_DROP = 2.2;
     private static final double TALUS_MAX_REACH = 96.0;
     /**
@@ -181,6 +195,15 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final double VALLEY_MAX_DROP = 10.0;
 
     // --- River caves (bore through a mountain instead of open-cutting a canyon) ---
+    /**
+     * PARKED: cave rivers are now their own future project with their own starting rules (user). With this
+     * {@code false}, the entire bore/dome path below is gated off (it becomes compile-time-unreachable dead
+     * code, PRESERVED verbatim for that future round): a river that still meets high terrain falls through to
+     * the feathered open-cut apron -- a LAST-RESORT open carve, never a roofed tunnel. {@code ceilY} then
+     * stays {@link RiverProvider.RiverColumn#OPEN_SKY}, so the carve density function's roof gate and the
+     * foundation pass's cave branch are never taken. Flip to {@code true} to resurrect cave rivers.
+     */
+    private static final boolean CAVE_RIVERS_ENABLED = false;
     /**
      * Blocks of (smoothed fine) rock that must loom above the river's water surface before the river
      * bores a CAVE through it rather than the carve open-cutting a canyon up to the surface. A large
@@ -328,6 +351,10 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private final int scale;
     /** Blocks per coarse cell = 32 * latentCompression * scale. */
     private final int cellSizeBlocks;
+    /** Blocks per coarse metre (1/resolution); passed to {@link RiverRouting} to scale its routing cost. */
+    private final double blocksPerMeter;
+    /** Coarse-elevation (metres) ceiling for river sources, derived from {@link #SOURCE_MAX_BLOCK_Y}. */
+    private final double maxSourceElevationMeters;
 
     /** regionKey -> routing (built lazily, deduplicated via FutureTask). */
     private final ConcurrentHashMap<Long, FutureTask<RiverRouting>> regions = new ConcurrentHashMap<>();
@@ -359,6 +386,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         this.scale = Math.max(1, scale);
         int coarseToNative = 32 * WorldPipelineModelConfig.latentCompression();
         this.cellSizeBlocks = coarseToNative * this.scale;
+        // Map block-Y <-> coarse metres via the model resolution -- the SAME mapping HeightConverter uses for
+        // positive heights (blockY = meters/resolution + seaLevelY). blocksPerMeter scales the routing cost
+        // into block units (so the W_* weights are resolution-independent); the source-altitude ceiling is
+        // SOURCE_MAX_BLOCK_Y converted back to metres, so elevation <= cap  <=>  blockY <= SOURCE_MAX_BLOCK_Y.
+        float resolution = WorldPipelineModelConfig.nativeResolution() / WorldScaleManager.clampScale(this.scale);
+        this.blocksPerMeter = 1.0 / resolution;
+        int seaLevelY = HeightConverter.convertToMinecraftHeight((short) 0, this.scale);
+        this.maxSourceElevationMeters = (SOURCE_MAX_BLOCK_Y - seaLevelY) * resolution;
     }
 
     @Override
@@ -495,7 +530,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // pre-existing cavern carved that rock away, the post-gen foundation pass rebuilds the U wall
         // solid. Columns outside the bore return null -> solid mountain rock.
         int roofHeight = (fineSurfaceY != UNKNOWN_SURFACE_Y) ? (fineSurfaceY - waterSurfaceY) : 0;
-        if (roofHeight > TUNNEL_ROOF_THRESHOLD) {
+        if (CAVE_RIVERS_ENABLED && roofHeight > TUNNEL_ROOF_THRESHOLD) {
             // Decide tunnel-vs-open by the roof over the river's CENTRELINE, not this column. A tall bank
             // BESIDE an open river has a high per-column roof but a low centreline roof; keying off the
             // column misread such banks as "mountain" and left them as vertical plugs / steep dome walls
@@ -1107,7 +1142,8 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 SEA_LEVEL_METERS, seed,
                 RIVER_THRESHOLD, BASE_HALF_WIDTH, WIDTH_PER_SQRT_FLOW,
                 0.0,  // channelDepth: handled in block space here, not in routing metres
-                0.0); // waterBelowTerrain: water inset applied in block space (WATER_INSET_BLOCKS)
+                0.0,  // waterBelowTerrain: water inset applied in block space (WATER_INSET_BLOCKS)
+                maxSourceElevationMeters, blocksPerMeter); // medium-altitude source clip + cost-routing scale
         // Seat the water surface on the real fine valley floor via a MONOTONE per-node profile (probed
         // lazily at river nodes, cached). Keeps RiverRouting MC-free; see sampleFloorYAtWorld.
         routing.setFineFloorSampler(this::sampleFloorYAtWorld);

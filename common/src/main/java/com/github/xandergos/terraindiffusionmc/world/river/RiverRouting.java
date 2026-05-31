@@ -147,6 +147,22 @@ public final class RiverRouting {
     /** {@link #edgeMidShiftCenti} "not yet computed" sentinel. */
     private static final int EDGE_MID_NOT_COMPUTED = Integer.MIN_VALUE;
 
+    // --- Cost-weighted routing (pick the best DOWNHILL path to the sea: low + smooth, around hills) ---
+    /**
+     * Routing replaces pure steepest-descent: among each cell's STRICTLY-LOWER neighbours, pick the one
+     * minimizing a cost-to-ocean potential that penalizes high ground ({@link #W_ELEV}) and rough/hilly
+     * ground ({@link #W_RELIEF}), with a small per-step length weight ({@link #W_LEN}) so longer, more
+     * serpentine valley routes are cheap (user: "move around the hills... might make rivers longer and
+     * that's okay"). {@code down[]} stays strictly downhill, so accumulation / ocean-distance / the monotone
+     * water surface / the valley-seek are preserved bit-for-bit -- only WHICH downhill neighbour is chosen
+     * changes. Costs are in BLOCKS (elevation/relief metres -> blocks via {@link #blocksPerMeter}), so the
+     * weights are independent of the model's metres-per-block resolution. Knobs: stronger hill-avoidance /
+     * bigger detours with W_RELIEF / W_ELEV up or W_LEN down; straighter rivers with W_LEN up.
+     */
+    private static final double W_LEN    = 0.15; // per-step base length weight (cheap: longer/serpentine OK)
+    private static final double W_ELEV   = 4.0;  // cost per block of altitude above sea (prefer low ground)
+    private static final double W_RELIEF = 20.0; // cost per block of local relief (prefer smooth; strongest hill signal)
+
     // --- Fine-floor profile (monotone, terrain-following water surface) ---
     /**
      * Provider-injected probe of the real (smoothed fine) ground block Y at a world position. Lets the
@@ -200,6 +216,13 @@ public final class RiverRouting {
     private final double widthPerSqrtFlow; // blocks added per sqrt(accumulation)
     private final double channelDepth;     // metres carved below the water surface
     private final double waterBelowTerrain; // metres the water sits below the node terrain
+    /** Rivers only exist at/below this coarse elevation (metres) -- the medium-altitude "start" band: a
+     *  river descending from a peak turns ON once it drops below this contour, so it starts at medium
+     *  altitude and slithers down (user). Set by the provider from a target block-Y. */
+    private final double maxSourceElevationMeters;
+    /** Blocks per coarse metre (= 1/resolution); converts elevation/relief to block units for the routing
+     *  cost so the cost weights are independent of the model's metres-per-block resolution. */
+    private final double blocksPerMeter;
 
     /** Injected fine-ground sampler (null until set by the provider); see {@link FineFloorSampler}. */
     private volatile FineFloorSampler fineFloorSampler;
@@ -226,11 +249,14 @@ public final class RiverRouting {
      * @param seaLevelMeters elevation at/below which a cell is sea (TD uses 0.0)
      * @param seed          world seed (drives deterministic node jitter)
      * @param riverThreshold drainage accumulation needed before an edge is a river
+     * @param maxSourceElevationMeters rivers only exist at/below this coarse elevation (medium-altitude start band)
+     * @param blocksPerMeter blocks per coarse metre (1/resolution); scales the routing cost into block units
      */
     public RiverRouting(float[] elevation, int rows, int cols, int cellSize,
                         int originX, int originZ, double seaLevelMeters, long seed,
                         double riverThreshold, double baseHalfWidth, double widthPerSqrtFlow,
-                        double channelDepth, double waterBelowTerrain) {
+                        double channelDepth, double waterBelowTerrain,
+                        double maxSourceElevationMeters, double blocksPerMeter) {
         if (elevation.length != rows * cols) {
             throw new IllegalArgumentException("elevation length " + elevation.length + " != " + (rows * cols));
         }
@@ -247,6 +273,8 @@ public final class RiverRouting {
         this.widthPerSqrtFlow = widthPerSqrtFlow;
         this.channelDepth = channelDepth;
         this.waterBelowTerrain = waterBelowTerrain;
+        this.maxSourceElevationMeters = maxSourceElevationMeters;
+        this.blocksPerMeter = blocksPerMeter;
 
         this.down = new int[rows * cols];
         this.up = new int[rows * cols];
@@ -261,7 +289,7 @@ public final class RiverRouting {
         java.util.Arrays.fill(this.nodeShiftCenti, SHIFT_NOT_COMPUTED);
         java.util.Arrays.fill(this.edgeMidShiftCenti, EDGE_MID_NOT_COMPUTED);
         fillDepressions();
-        computeFlowDirections();
+        computeCostRouting();
         computeAccumulation();
         computeUpstream();
         computeOceanDistance();
@@ -315,35 +343,102 @@ public final class RiverRouting {
         return r >= 0 && r < rows && c >= 0 && c < cols;
     }
 
-    /** D8: each cell points to its steepest-downhill neighbour, or -1 if it is a pit/sink. */
-    private void computeFlowDirections() {
+    /**
+     * Cost-weighted DOWNHILL routing: replaces pure steepest-descent so rivers take the best path to the
+     * sea -- staying low and on smooth ground, bending AROUND hills rather than plunging over them (user:
+     * "generate the best path to finding the ocean while avoiding hitting high altitude and hills, move
+     * around the hills... might make rivers longer and that's okay").
+     *
+     * <p>For every cell, {@code down[i]} points to the STRICTLY-LOWER in-bounds neighbour that minimizes a
+     * cost-to-ocean potential {@code cost[i] = min over lower b of (cost[b] + stepCost(i,b))}. Because cells
+     * are processed in ASCENDING elevation, every strictly-lower neighbour's cost is already final when a
+     * cell is handled, so one pass computes the exact min-cost downhill route (the strictly-downhill edges
+     * form a DAG -- no iterative relaxation needed). Outlets (cost 0): sea cells and border "pour points" (a
+     * cell with no lower in-bounds neighbour -- exactly today's {@code down=-1} edge-outflow case). The step
+     * cost penalizes high + rough ground (see the W_* constants), so among the post-fill downhill options the
+     * river prefers low, smooth valley corridors and skirts ridges.</p>
+     *
+     * <p><b>Invariant:</b> {@code down[i]} is always strictly downhill, so accumulation, ocean-distance, the
+     * monotone water surface and the centreline valley-seek are all preserved exactly -- only the CHOICE of
+     * downhill neighbour changes from "steepest" to "lowest-cost".</p>
+     */
+    private void computeCostRouting() {
+        // Coarse local relief (max |delta-elevation| to the 8 neighbours), metres -- a cheap roughness proxy:
+        // ~0 on plains / valley floors (depression-fill flattens basins), large on hill flanks and ridges.
+        float[] relief = new float[rows * cols];
         for (int r = 0; r < rows; r++) {
             for (int c = 0; c < cols; c++) {
                 int i = idx(r, c);
                 double e = elevation[i];
-                int best = -1;
-                double bestDrop = 0.0;
+                double mx = 0.0;
                 for (int d = 0; d < 8; d++) {
-                    int nr = r + DZ[d];
-                    int nc = c + DX[d];
-                    if (!inBounds(nr, nc)) {
-                        // A downhill neighbour off the grid edge is treated as outflow toward the
-                        // edge (drainage leaves the region); represented by pointing at -1 only if
-                        // nothing in-bounds is lower. Edge outflow handled implicitly below.
-                        continue;
-                    }
-                    int ni = idx(nr, nc);
-                    // Diagonal steps are longer, so normalise the drop by step length.
-                    double stepLen = (DX[d] != 0 && DZ[d] != 0) ? 1.4142135623730951 : 1.0;
-                    double drop = (e - elevation[ni]) / stepLen;
-                    if (drop > bestDrop) {
-                        bestDrop = drop;
-                        best = ni;
-                    }
+                    int nr = r + DZ[d], nc = c + DX[d];
+                    if (!inBounds(nr, nc)) continue;
+                    double diff = Math.abs(e - elevation[idx(nr, nc)]);
+                    if (diff > mx) mx = diff;
                 }
-                down[i] = best;
+                relief[i] = (float) mx;
             }
         }
+
+        double[] cost = new double[rows * cols];
+        java.util.Arrays.fill(cost, Double.POSITIVE_INFINITY);
+        Integer[] order = new Integer[rows * cols];
+        for (int i = 0; i < order.length; i++) {
+            order[i] = i;
+        }
+        // Ascending elevation: a cell's strictly-lower neighbours are all finalized before it is processed.
+        java.util.Arrays.sort(order, (a, b) -> Double.compare(elevation[a], elevation[b]));
+        for (int k = 0; k < order.length; k++) {
+            int i = order[k];
+            if (elevation[i] <= seaLevelMeters) {
+                cost[i] = 0.0; // the sea: a free outlet
+                down[i] = -1;
+                continue;
+            }
+            int r = i / cols, c = i % cols;
+            double e = elevation[i];
+            int best = -1;
+            double bestCost = Double.POSITIVE_INFINITY;
+            for (int d = 0; d < 8; d++) {
+                int nr = r + DZ[d], nc = c + DX[d];
+                if (!inBounds(nr, nc)) continue;
+                int ni = idx(nr, nc);
+                if (elevation[ni] >= e) continue;             // strictly downhill only -> keeps the DAG + descent invariant
+                double cb = cost[ni];
+                if (cb == Double.POSITIVE_INFINITY) continue; // neighbour reaches no outlet (cannot happen post-fill; guard)
+                double stepLen = (DX[d] != 0 && DZ[d] != 0) ? 1.4142135623730951 : 1.0;
+                double total = cb + stepCost(stepLen, ni, relief);
+                if (total < bestCost) {
+                    bestCost = total;
+                    best = ni;
+                }
+            }
+            if (best < 0) {
+                // No strictly-lower in-bounds neighbour: a border pour point (drains off-grid). It IS an
+                // outlet -- identical to today's steepest-descent down=-1 -- so give it cost 0 and let uphill
+                // cells route to it, preserving cross-region rivers that exit the region edge (continue in
+                // the neighbouring region via the halo overlap).
+                down[i] = -1;
+                cost[i] = 0.0;
+            } else {
+                down[i] = best;
+                cost[i] = bestCost;
+            }
+        }
+    }
+
+    /**
+     * Routing step cost into a strictly-lower neighbour {@code b}, in BLOCKS: a small base length plus
+     * penalties for {@code b}'s altitude above the sea and its local relief. Converting metres -> blocks via
+     * {@link #blocksPerMeter} keeps the W_* weights independent of the model's metres-per-block resolution.
+     */
+    private double stepCost(double stepLen, int b, float[] relief) {
+        double elevBlocks   = Math.max(0.0, elevation[b] - seaLevelMeters) * blocksPerMeter;
+        double reliefBlocks = relief[b] * blocksPerMeter;
+        return W_LEN * stepLen * cellSize
+             + W_ELEV * elevBlocks
+             + W_RELIEF * reliefBlocks;
     }
 
     /** Flow accumulation: process cells high-to-low, pushing accumulated count downstream. */
@@ -453,7 +548,13 @@ public final class RiverRouting {
     }
 
     private boolean isRiverCell(int i) {
-        return down[i] >= 0 && accum[i] >= riverThreshold && elevation[i] > seaLevelMeters;
+        // Source-altitude clip: rivers only exist at/below the medium-altitude band, so one descending from a
+        // peak turns ON only once it drops below maxSourceElevationMeters (it "starts" at medium altitude and
+        // slithers down). Accumulation is still computed globally, so the river that appears already carries
+        // its full upstream drainage -> realistic width. A pure elevation threshold -> deterministic + seam-safe.
+        return down[i] >= 0 && accum[i] >= riverThreshold
+                && elevation[i] > seaLevelMeters
+                && elevation[i] <= maxSourceElevationMeters;
     }
 
     private double halfWidthFor(double accumulation) {
@@ -934,6 +1035,8 @@ public final class RiverRouting {
     public int rows() { return rows; }
     public int cols() { return cols; }
     public float accumAt(int r, int c) { return accum[idx(r, c)]; }
+    /** Filled elevation (metres) at a cell -- the values the routing actually used. Test-only introspection. */
+    public float elevationAt(int r, int c) { return elevation[idx(r, c)]; }
     public int downAt(int r, int c) { return down[idx(r, c)]; }
     public boolean riverAt(int r, int c) { return isRiverCell(idx(r, c)); }
     public int rawFloorYAt(int r, int c) { return rawFloorY(idx(r, c)); }
