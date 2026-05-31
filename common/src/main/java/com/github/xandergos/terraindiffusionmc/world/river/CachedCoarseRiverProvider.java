@@ -200,12 +200,17 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
 
     // --- Cave-mouth dome + carved-face erosion (round entrance/exit plugs; rough the cliff faces) ---
     /**
-     * The cave-mouth dome (which rounds the vertical plug above an entrance/exit into an upside-down
-     * bowl) fades out as the bore roof thickens past the threshold by this many blocks. Small = the dome
-     * only opens the immediate mouth (thicker roof stays a closed tunnel, preserving the caves the user
-     * loves); large = more of the river's mountain crossing opens into a rounded valley.
+     * The cave-mouth dome (which rounds the rock above an entrance/exit into a feathered arch) fades out
+     * as the CENTRELINE roof thickens past the tunnel threshold by this many blocks. This is the
+     * LONGITUDINAL localization knob: the dome fires ONLY where the centreline roof is within this many
+     * blocks of the threshold -- i.e. only right at a MOUTH, where the roof is thinning toward the
+     * opening. Kept SMALL on purpose: a thick-roof ridge crest gets domeFade <= 0 => null => the cave
+     * stays buried and INVISIBLE on the map, so the dome can no longer redraw the corridor-long open
+     * trench the old wide value (32) carved alongside buried rivers (user: "i dont ever want to see that
+     * line"). Raise for a longer, gentler arch (watch for the map line creeping back along LOW ridges,
+     * whose crest roof is itself near the threshold); lower to tuck the arch tighter to the opening.
      */
-    private static final double DOME_OVER_FADE = 32.0;
+    private static final double DOME_OVER_FADE = 10.0;
     /** The dome surface meets the cave opening this many blocks above the roof (a thin framing lip). */
     private static final int DOME_RIM_LIP = 1;
     /** Horizontal dome reach per block of plug height above the opening (bigger = a wider, gentler dome). */
@@ -464,21 +469,39 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             if (ceilY < waterSurfaceY + CEIL_MIN_HEADROOM) ceilY = waterSurfaceY + CEIL_MIN_HEADROOM;
 
             if (s.distanceBlocks > tunnelHalf) {
-                // BURIED OUTSIDE THE BORE. Everything beyond the tunnel half-width is left as solid natural
-                // rock (return null), so a river-cave stays fully ROOFED along its whole length and is
-                // INVISIBLE from the surface / on the map until the terrain itself drops away. The river
-                // EMERGES naturally downstream, where the fine roof falls below TUNNEL_ROOF_THRESHOLD and the
-                // column flips to the open-cut regime below -- a real cave mouth in the hillside right there.
+                // MOUTH-LOCALIZED CAVE-MOUTH ARCH. Outside the bore the mountain is solid rock so the cave
+                // stays ROOFED and INVISIBLE on the map (30/n) -- EXCEPT right at a mouth, where the rock
+                // above the opening is rounded down into a feathered arch that blends the cave entrance into
+                // the hillside (user: "if it was feathered out it would make for a nice arch... fix the
+                // blending a bit more"). The arch is an OPEN-SKY convex flank carved from the cave opening up
+                // to the natural surface, with erosion noise so it reads as eroded rock, not a machined
+                // slope; the foundation pass biome-skins it into a grassy/snowy rounded hill over the cave.
                 //
-                // This deliberately REMOVES the old open-sky "cave-mouth dome". That dome carved the plug
-                // beside the bore down into an OPEN bowl wherever the centreline roof sat in the ~24-56 band
-                // -- which is most of a coarse-routed mountain crossing -- so it ran a continuous open trench
-                // alongside the buried river and drew the cave on the overworld map as a hard line (user:
-                // "i dont ever want to see that line... i shouldn't know there's a cave river on my map until
-                // it emerges"). It was also the striated stone bowls flanking the channel. Keeping the cave
-                // roofed is the fix. A LOCALIZED mouth-only rounding (fired only at the true longitudinal
-                // opening, not across the whole corridor) can be re-added later if bare mouths read too abrupt.
-                return null;
+                // The fade is keyed to the CENTRELINE roof (`over`) and is deliberately TIGHT
+                // (DOME_OVER_FADE=10): domeFade > 0 only where the centreline roof is within ~10 blocks of
+                // the threshold -- i.e. only at the longitudinal MOUTH, where the roof is thinning toward the
+                // opening. A thick-roof ridge crest gets domeFade <= 0 => null => the cave stays buried, so
+                // this does NOT reintroduce the corridor-long open trench the old wide fade (32) drew on the
+                // map. (This is the localized re-add promised when 30/n removed the wide dome.)
+                double domeFade = 1.0 - over / DOME_OVER_FADE;     // 1 at a thin-roof mouth, 0 a bit deeper in
+                if (domeFade <= 0.0) {
+                    return null; // not at a mouth: solid rock, keep the cave roofed + invisible on the map
+                }
+                int mouthY = ceilY + DOME_RIM_LIP;                 // arch meets the cave opening at the roof line
+                int domeHeight = fineSurfaceY - mouthY;            // plug height standing above the opening
+                if (domeHeight <= 0) {
+                    return null; // nothing protruding to round
+                }
+                double domeReach = Math.min(DOME_MAX_REACH, DOME_REACH_PER_HEIGHT * domeHeight) * domeFade;
+                double d = s.distanceBlocks - tunnelHalf;
+                if (d > domeReach) {
+                    return null; // beyond the arch: undisturbed natural terrain
+                }
+                double t = domeReach > 1e-6 ? d / domeReach : 1.0; // 0 at the bore rim, 1 at the arch edge
+                double domeProfile = 1.0 - (1.0 - t) * (1.0 - t);  // convex flank: steep at the rim, leveling out
+                int domeSurfaceY = mouthY + (int) Math.round(domeProfile * domeHeight
+                        + EROSION_DEPTH * erosionNoise(blockX, blockZ) * t); // erosion grows outward (clean rim)
+                return new RiverColumn(waterSurfaceY, domeSurfaceY); // OPEN-SKY dry rounded arch/hill
             }
 
             // Wide-U cross-section: ONE parabola for the solid floor across the whole bore -- deepest at
