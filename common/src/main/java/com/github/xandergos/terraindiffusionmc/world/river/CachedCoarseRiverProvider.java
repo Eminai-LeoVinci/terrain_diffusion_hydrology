@@ -199,52 +199,40 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final double CAVE_WALL_HEIGHT_FRAC = 0.55;
 
     // --- Cave-mouth dome + carved-face erosion (round entrance/exit plugs; rough the cliff faces) ---
-    /**
-     * The cave-mouth dome (which rounds the rock above an entrance/exit into a feathered arch) fades out
-     * as the CENTRELINE roof thickens past the tunnel threshold by this many blocks. This is the
-     * LONGITUDINAL localization knob: the dome fires ONLY where the centreline roof is within this many
-     * blocks of the threshold -- i.e. only right at a MOUTH, where the roof is thinning toward the
-     * opening. Kept SMALL on purpose: a thick-roof ridge crest gets domeFade <= 0 => null => the cave
-     * stays buried and INVISIBLE on the map, so the dome can no longer redraw the corridor-long open
-     * trench the old wide value (32) carved alongside buried rivers (user: "i dont ever want to see that
-     * line"). Raise for a longer, gentler arch (watch for the map line creeping back along LOW ridges,
-     * whose crest roof is itself near the threshold); lower to tuck the arch tighter to the opening.
-     */
-    private static final double DOME_OVER_FADE = 10.0;
     /** The dome surface meets the cave opening this many blocks above the roof (a thin framing lip). */
     private static final int DOME_RIM_LIP = 1;
-    /** Horizontal dome reach per block of OPENING depth (effHeight) -- matches the open-cut apron's gentle ratio. */
+    /** Horizontal dome reach per block of cap height -- matches the open-cut apron's gentle ratio. */
     private static final double DOME_REACH_PER_HEIGHT = 2.2;
     /**
-     * Cap on the dome's lateral reach, in blocks. Matches the open-cut apron cap ({@code BANK_TAPER_MAX_BLOCKS})
+     * Cap on the dome's LATERAL reach, in blocks. Matches the open-cut apron cap ({@code BANK_TAPER_MAX_BLOCKS})
      * so a cave-mouth arch feathers down to the ground over the same gentle span as an ordinary feathered bank
      * -- the dome flank is no longer crushed into a side cliff (user: "i dont want those cliff on the side").
      * Raise for an even gentler flank on the tallest mouths (wider open bowl); lower to tuck the opening tighter.
      */
     private static final double DOME_MAX_REACH = 96.0;
     /**
-     * Longitudinal mouth fade. The cave-mouth arch opens the cap to the sky, which is only correct AT a
-     * REAL mouth -- where the channel actually emerges -- and only for a SHORT stretch back from it. The
-     * centreline-roof MAGNITUDE ({@link #DOME_OVER_FADE}) localizes the arch to a thin roof, but its
-     * horizontal span is slope-dependent: on a GENTLE exit grade the 10-block roof band stretches the
-     * arch ~40 blocks back along the channel, so the cap feathered inward far behind the opening (user:
-     * "the taper inwards effect is still prevalent 38-40 blocks back from the exit"). So ALSO bound the
-     * arch by a DIRECT longitudinal distance: probe the centreline UP/DOWNSTREAM along the flow tangent
+     * Cap on the dome's LONGITUDINAL reach, in blocks -- how far the mouth crater feathers UP/DOWNSTREAM
+     * along the channel, back into the hill. This is the entrance/exit-FACE taper: the rock at the mouth
+     * used to rear up as a vertical stone wall along the flow axis (the dome feathered only the LATERAL
+     * flanks), so the face is now rounded back over this span the same way the sides are (user: "the
+     * entrances and exits ... i dont want to see a stone wall ... gradually make its way down"). Held
+     * BELOW the lateral cap ({@link #DOME_MAX_REACH}) on purpose: the crater must still pinch shut along a
+     * buried corridor so its middle stays roofed + INVISIBLE on the map (user: "i dont ever want to see
+     * that line"). A corridor longer than ~2x this keeps a buried middle; a ridge thinner than that gets
+     * notched open (acceptable -- a short notch, not a corridor-long trench). Raise for a gentler, longer
+     * entrance ramp (watch the map for open patches bridging short ridges); lower to tuck mouths tighter.
+     */
+    private static final double LON_MAX_REACH = 48.0;
+    /**
+     * The longitudinal reach is realised by probing the centreline UP/DOWNSTREAM along the flow tangent
      * for the nearest point whose (smoothed fine) roof drops to <= {@link #TUNNEL_ROOF_THRESHOLD} (the
-     * true opening), and fade the dome to nothing by {@link #MOUTH_ARCH_REACH} blocks from it -- a
-     * slope-INDEPENDENT tuck that pinches the arch off close to the mouth on any grade. The probe walks
-     * {@link #MOUTH_PROBE_COUNT} steps of {@link #MOUTH_PROBE_STEP} blocks each way (reach == arch reach).
+     * true opening); that distance is the crater's longitudinal axis (0 AT the opening). The probe walks
+     * {@link #MOUTH_PROBE_COUNT} steps of {@link #MOUTH_PROBE_STEP} blocks each way, so its reach
+     * ({@code STEP*COUNT}) must cover {@link #LON_MAX_REACH} -- beyond it the roof reads as a buried
+     * stretch and the cave stays roofed. Probes reuse the tile-cached fine heightmap (cheap once warm).
      */
     private static final double MOUTH_PROBE_STEP = 4.0;
-    private static final int MOUTH_PROBE_COUNT = 6;
-    /**
-     * Longitudinal reach (blocks) of the cave-mouth arch: the dome fades from full AT the opening to
-     * nothing this far UP/DOWNSTREAM along the channel. Set well below the slope-dependent
-     * {@link #DOME_OVER_FADE} horizontal span (which overshot to ~40 blocks on gentle exit grades) so the
-     * arch tucks tight to the mouth instead of feathering deep back. Raise for a longer, gentler arch;
-     * lower to tuck it tighter (watch for the mouth reading as an abrupt punched hole if set too small).
-     */
-    private static final double MOUTH_ARCH_REACH = 24.0;
+    private static final int MOUTH_PROBE_COUNT = 12;
     /** Peak +/- erosion displacement of a carved cliff/dome face, in blocks (gouges/ledges, not a smooth slope). */
     private static final double EROSION_DEPTH = 3.0;
     /** Wall height (blocks) at which apron erosion reaches full strength -- short banks stay smooth, tall cliffs erode. */
@@ -497,69 +485,49 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             if (ceilY < waterSurfaceY + CEIL_MIN_HEADROOM) ceilY = waterSurfaceY + CEIL_MIN_HEADROOM;
 
             if (s.distanceBlocks > tunnelHalf) {
-                // MOUTH-LOCALIZED CAVE-MOUTH ARCH. Outside the bore the mountain is solid rock so the cave
-                // stays ROOFED and INVISIBLE on the map (30/n) -- EXCEPT right at a mouth, where the rock
-                // above the opening is rounded down into a feathered arch that blends the cave entrance into
-                // the hillside (user: "if it was feathered out it would make for a nice arch... fix the
-                // blending a bit more"). The arch is an OPEN-SKY convex flank carved from the cave opening up
-                // to the natural surface, with erosion noise so it reads as eroded rock, not a machined
-                // slope; the foundation pass biome-skins it into a grassy/snowy rounded hill over the cave.
+                // MOUTH CRATER (open-sky rounded entrance/exit). Outside the bore the mountain is solid rock
+                // so the cave stays ROOFED and INVISIBLE on the map (30/n) -- EXCEPT around a mouth, where the
+                // rock is rounded down into a feathered open arch that blends the opening into the hillside.
+                // 39/n feathered the LATERAL flanks to the ground (user: "doesnt leave a cliff on the sides");
+                // this rounds the ENTRANCE/EXIT FACE the same way, back along the flow axis, so it no longer
+                // rears up as a vertical stone wall (user: "the entrances and exits ... i dont want to see a
+                // stone wall ... gradually make its way down"). The foundation pass biome-skins the result
+                // into a grassy/snowy rounded hill over the cave.
                 //
-                // The fade is keyed to the CENTRELINE roof (`over`) and is deliberately TIGHT
-                // (DOME_OVER_FADE=10): domeFade > 0 only where the centreline roof is within ~10 blocks of
-                // the threshold -- i.e. only at the longitudinal MOUTH, where the roof is thinning toward the
-                // opening. A thick-roof ridge crest gets domeFade <= 0 => null => the cave stays buried, so
-                // this does NOT reintroduce the corridor-long open trench the old wide fade (32) drew on the
-                // map. (This is the localized re-add promised when 30/n removed the wide dome.)
-                double domeFade = 1.0 - over / DOME_OVER_FADE;     // 1 at a thin-roof mouth, 0 a bit deeper in
-                if (domeFade <= 0.0) {
-                    return null; // not at a mouth: solid rock, keep the cave roofed + invisible on the map
-                }
-                // LONGITUDINAL MOUTH FADE. domeFade (centreline-roof magnitude) localizes the arch to a
-                // THIN roof, but its horizontal span is slope-dependent -- on a gentle EXIT grade the
-                // 10-block roof band stretched the arch ~40 blocks back, feathering the cap inward far
-                // behind the opening (user: "taper inwards ... 38-40 blocks back from the exit"). So ALSO
-                // bound it by a direct longitudinal distance: find the nearest true opening (roof drops to
-                // the threshold) up/downstream along the flow, and fade the dome to nothing by
-                // MOUTH_ARCH_REACH blocks from it. mouthDist == MAX_VALUE (no opening within reach) => fade
-                // 0 => null: cap stays solid + cave buried (this also subsumes the old mid-corridor gate).
-                // lonFade only ever SHRINKS the arch vs domeFade alone, so it cannot add carving.
-                double mouthDist = mouthDistanceBlocks(s.nearestX, s.nearestZ, s.tangentX, s.tangentZ, waterSurfaceY);
-                double lonFade = smoothstep01(1.0 - mouthDist / MOUTH_ARCH_REACH); // 1 AT the opening -> 0 by the reach
-                if (lonFade <= 0.0) {
-                    return null; // no opening within the arch's longitudinal reach: cap stays solid + buried
-                }
+                // The surface is ONE convex crater around the opening, parameterised by an ELLIPTICAL
+                // horizontal distance with a gentle reach on each axis (both scaled to the cap height at the
+                // open-cut apron's ratio): LATERAL = distance beyond the bore rim (reachLat, the 39/n flank),
+                // LONGITUDINAL = distance along the flow to the true opening (reachLon, the new face taper). It
+                // rounds from the opening (mouthY, the roof line) up to the natural surface at the rim and
+                // hands back to undisturbed terrain there (t >= 1), so it always reaches the ground with no
+                // cliff in EITHER axis. The longitudinal axis is a DIRECT distance (slope INDEPENDENT), so a
+                // steep exit no longer crushes the taper into a wall the way a centreline-roof fade would (the
+                // bug 36/n first hit laterally). No-map-line is preserved by reachLon being short: a buried
+                // stretch has no opening within the probe reach (mouthDist == MAX_VALUE => t >= 1 => null =>
+                // roofed + invisible), and a long corridor keeps a buried middle (its centre is > reachLon
+                // from either mouth). The cheap dLat prune skips the probe for far-lateral columns.
                 int mouthY = ceilY + DOME_RIM_LIP;                 // arch meets the cave opening at the roof line
-                int domeHeight = fineSurfaceY - mouthY;            // FULL plug height standing above the opening
+                int domeHeight = fineSurfaceY - mouthY;            // FULL cap height standing above the opening
                 if (domeHeight <= 0) {
                     return null; // nothing protruding to round
                 }
-                // DECOUPLE the longitudinal localization from the LATERAL flank slope. The old reach was
-                // min(reach, k*domeHeight) * domeFade * lonFade -- away from the true opening the SAME tall plug
-                // (domeHeight) was rounded over a fade-CRUSHED reach, so the arch's sides reared up as a near-
-                // vertical CLIFF (user: "i dont want those cliff on the side anymore ... taper ... till it
-                // reaches the ground"). Instead let the fades set how DEEP the arch opens here (effHeight) and
-                // scale the lateral reach to THAT depth at the open-cut apron's gentle ratio (DOME_REACH_PER_HEIGHT,
-                // cap DOME_MAX_REACH, NO fade multiplier). The flank then keeps a ~constant gentle grade wherever
-                // it fires -- always rounding all the way down to the ground -- while the opening still pinches
-                // shut longitudinally (effHeight -> 0 back from the mouth) so the cap stays solid and the cave is
-                // not redrawn corridor-long on the map (the 36/n longitudinal tuck is preserved verbatim above).
-                double openFrac = domeFade * lonFade;              // 0..1 longitudinal localization of the opening
-                int effHeight = (int) Math.round(openFrac * domeHeight); // how DEEP the arch actually opens here
-                if (effHeight <= 0) {
-                    return null; // pinched shut at this point along the flow: solid cap, cave stays buried
+                double dLat = s.distanceBlocks - tunnelHalf;       // lateral overhang beyond the bore rim
+                double reachLat = Math.min(DOME_MAX_REACH, DOME_REACH_PER_HEIGHT * domeHeight)
+                        + BANK_EDGE_VARIATION * bankEdgeNoise(blockX, blockZ); // undulate the edge like the apron
+                if (dLat > reachLat) {
+                    return null; // beyond the lateral flank: natural terrain (cheap prune before the probe)
                 }
-                int effFloorY = fineSurfaceY - effHeight;          // arch floor: == mouthY at a full opening, never below the cave roof
-                double domeReach = Math.min(DOME_MAX_REACH, DOME_REACH_PER_HEIGHT * effHeight)
-                        + BANK_EDGE_VARIATION * bankEdgeNoise(blockX, blockZ); // undulate the edge like the apron (no flat wall line)
-                double d = s.distanceBlocks - tunnelHalf;
-                if (d > domeReach) {
-                    return null; // beyond the feathered arch flank: undisturbed natural terrain
+                double reachLon = Math.min(LON_MAX_REACH, DOME_REACH_PER_HEIGHT * domeHeight);
+                double dLon = mouthDistanceBlocks(s.nearestX, s.nearestZ, s.tangentX, s.tangentZ, waterSurfaceY);
+                double nx = reachLat > 1e-6 ? dLat / reachLat : 1.0;
+                double nz = reachLon > 1e-6 ? dLon / reachLon : 1.0;
+                double t = Math.sqrt(nx * nx + nz * nz);           // elliptical distance: 1 on the feathered rim
+                if (t >= 1.0) {
+                    return null; // beyond the crater or a buried stretch: roofed mountain, invisible on the map
                 }
-                double t = domeReach > 1e-6 ? d / domeReach : 1.0; // 0 at the bore rim, 1 at the flank's ground edge
-                double domeProfile = 1.0 - (1.0 - t) * (1.0 - t);  // convex: an arch face at the rim, easing FLAT into the ground
-                double erodeAmp = EROSION_DEPTH * Math.min(1.0, effHeight / EROSION_FULL_HEIGHT);
-                int domeSurfaceY = effFloorY + (int) Math.round(domeProfile * effHeight
+                double domeProfile = 1.0 - (1.0 - t) * (1.0 - t);  // convex: an arch face at the opening, easing FLAT into the ground
+                double erodeAmp = EROSION_DEPTH * Math.min(1.0, domeHeight / EROSION_FULL_HEIGHT);
+                int domeSurfaceY = mouthY + (int) Math.round(domeProfile * domeHeight
                         + erodeAmp * erosionNoise(blockX, blockZ) * t); // erosion grows outward -> stepped/terraced face, clean rim
                 return new RiverColumn(waterSurfaceY, domeSurfaceY); // OPEN-SKY dry rounded arch/hill
             }
@@ -787,9 +755,10 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * MOUTH -- the closest point UP or DOWNSTREAM along the flow tangent whose (smoothed fine) roof over
      * the centreline drops to at most {@link #TUNNEL_ROOF_THRESHOLD}, i.e. where the channel opens to the
      * sky. Returns {@link Double#MAX_VALUE} if the roof stays thick both ways within
-     * {@code MOUTH_PROBE_STEP*MOUTH_PROBE_COUNT} blocks (a buried stretch, not a mouth). Used to fade the
-     * cave-mouth arch out with distance from the opening so it tucks tight to the mouth instead of
-     * feathering deep back along the buried channel. The water-surface datum is the query column's (it
+     * {@code MOUTH_PROBE_STEP*MOUTH_PROBE_COUNT} blocks (a buried stretch, not a mouth). This is the
+     * LONGITUDINAL axis of the open mouth crater: it rounds the entrance/exit face down over this distance
+     * and hands back to roofed (invisible) mountain beyond it, so the cave stays buried mid-corridor. The
+     * water-surface datum is the query column's (it
      * changes only slightly over the short probe), so this is a cheap roof estimate, not an exact
      * re-route; probes reuse the tile-cached fine heightmap. Returns {@code 0.0} (treat as AT a mouth)
      * when the tangent is unavailable, so a legit mouth is never suppressed by a missing flow direction.
