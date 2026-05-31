@@ -213,10 +213,15 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final double DOME_OVER_FADE = 10.0;
     /** The dome surface meets the cave opening this many blocks above the roof (a thin framing lip). */
     private static final int DOME_RIM_LIP = 1;
-    /** Horizontal dome reach per block of plug height above the opening (bigger = a wider, gentler dome). */
+    /** Horizontal dome reach per block of OPENING depth (effHeight) -- matches the open-cut apron's gentle ratio. */
     private static final double DOME_REACH_PER_HEIGHT = 2.2;
-    /** Cap on the dome's horizontal reach, in blocks. */
-    private static final double DOME_MAX_REACH = 56.0;
+    /**
+     * Cap on the dome's lateral reach, in blocks. Matches the open-cut apron cap ({@code BANK_TAPER_MAX_BLOCKS})
+     * so a cave-mouth arch feathers down to the ground over the same gentle span as an ordinary feathered bank
+     * -- the dome flank is no longer crushed into a side cliff (user: "i dont want those cliff on the side").
+     * Raise for an even gentler flank on the tallest mouths (wider open bowl); lower to tuck the opening tighter.
+     */
+    private static final double DOME_MAX_REACH = 96.0;
     /**
      * Longitudinal mouth fade. The cave-mouth arch opens the cap to the sky, which is only correct AT a
      * REAL mouth -- where the channel actually emerges -- and only for a SHORT stretch back from it. The
@@ -525,19 +530,37 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                     return null; // no opening within the arch's longitudinal reach: cap stays solid + buried
                 }
                 int mouthY = ceilY + DOME_RIM_LIP;                 // arch meets the cave opening at the roof line
-                int domeHeight = fineSurfaceY - mouthY;            // plug height standing above the opening
+                int domeHeight = fineSurfaceY - mouthY;            // FULL plug height standing above the opening
                 if (domeHeight <= 0) {
                     return null; // nothing protruding to round
                 }
-                double domeReach = Math.min(DOME_MAX_REACH, DOME_REACH_PER_HEIGHT * domeHeight) * domeFade * lonFade;
+                // DECOUPLE the longitudinal localization from the LATERAL flank slope. The old reach was
+                // min(reach, k*domeHeight) * domeFade * lonFade -- away from the true opening the SAME tall plug
+                // (domeHeight) was rounded over a fade-CRUSHED reach, so the arch's sides reared up as a near-
+                // vertical CLIFF (user: "i dont want those cliff on the side anymore ... taper ... till it
+                // reaches the ground"). Instead let the fades set how DEEP the arch opens here (effHeight) and
+                // scale the lateral reach to THAT depth at the open-cut apron's gentle ratio (DOME_REACH_PER_HEIGHT,
+                // cap DOME_MAX_REACH, NO fade multiplier). The flank then keeps a ~constant gentle grade wherever
+                // it fires -- always rounding all the way down to the ground -- while the opening still pinches
+                // shut longitudinally (effHeight -> 0 back from the mouth) so the cap stays solid and the cave is
+                // not redrawn corridor-long on the map (the 36/n longitudinal tuck is preserved verbatim above).
+                double openFrac = domeFade * lonFade;              // 0..1 longitudinal localization of the opening
+                int effHeight = (int) Math.round(openFrac * domeHeight); // how DEEP the arch actually opens here
+                if (effHeight <= 0) {
+                    return null; // pinched shut at this point along the flow: solid cap, cave stays buried
+                }
+                int effFloorY = fineSurfaceY - effHeight;          // arch floor: == mouthY at a full opening, never below the cave roof
+                double domeReach = Math.min(DOME_MAX_REACH, DOME_REACH_PER_HEIGHT * effHeight)
+                        + BANK_EDGE_VARIATION * bankEdgeNoise(blockX, blockZ); // undulate the edge like the apron (no flat wall line)
                 double d = s.distanceBlocks - tunnelHalf;
                 if (d > domeReach) {
-                    return null; // beyond the (longitudinally-tucked) arch: undisturbed natural terrain
+                    return null; // beyond the feathered arch flank: undisturbed natural terrain
                 }
-                double t = domeReach > 1e-6 ? d / domeReach : 1.0; // 0 at the bore rim, 1 at the arch edge
-                double domeProfile = 1.0 - (1.0 - t) * (1.0 - t);  // convex flank: steep at the rim, leveling out
-                int domeSurfaceY = mouthY + (int) Math.round(domeProfile * domeHeight
-                        + EROSION_DEPTH * erosionNoise(blockX, blockZ) * t); // erosion grows outward (clean rim)
+                double t = domeReach > 1e-6 ? d / domeReach : 1.0; // 0 at the bore rim, 1 at the flank's ground edge
+                double domeProfile = 1.0 - (1.0 - t) * (1.0 - t);  // convex: an arch face at the rim, easing FLAT into the ground
+                double erodeAmp = EROSION_DEPTH * Math.min(1.0, effHeight / EROSION_FULL_HEIGHT);
+                int domeSurfaceY = effFloorY + (int) Math.round(domeProfile * effHeight
+                        + erodeAmp * erosionNoise(blockX, blockZ) * t); // erosion grows outward -> stepped/terraced face, clean rim
                 return new RiverColumn(waterSurfaceY, domeSurfaceY); // OPEN-SKY dry rounded arch/hill
             }
 
