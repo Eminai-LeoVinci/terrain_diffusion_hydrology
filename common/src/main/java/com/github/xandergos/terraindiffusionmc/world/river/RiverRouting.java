@@ -130,6 +130,23 @@ public final class RiverRouting {
     /** {@link #nodeShiftCenti} "not yet computed" sentinel. */
     private static final int SHIFT_NOT_COMPUTED = Integer.MIN_VALUE;
 
+    // --- Edge-interior valley-seek (bend the centreline around a hill sitting BETWEEN two nodes) ---
+    /**
+     * The per-node shift (above) only moves the ~512-block node points; the centreline between them is a
+     * blind Hermite arc that never sees mid-edge terrain, so a hill sitting BETWEEN two valley-seated nodes
+     * still gets bored head-on (a vertical-walled tunnel). These interior STATIONS run the same valley-seek
+     * at points along each edge and bend the curve toward the lower ground via an additive lateral bump, so
+     * the channel weaves around the hill and the cave-bore gate stops firing. The bump vanishes in value AND
+     * slope at the edge ends ({@link #edgeBumpWeight}), so the endpoint Hermite -- hence node C1 -- is
+     * untouched: a node kink (which reverted the per-column 32/n attempt) is impossible by construction.
+     * Knobs: more/finer weaving with EDGE_INTERIOR_STATIONS up or EDGE_MID_DAMP up; tame with them down.
+     */
+    private static final int    EDGE_INTERIOR_STATIONS    = 2;     // stations per edge (at t = j/(M+1)); M
+    private static final double MAX_EDGE_MID_SHIFT_BLOCKS  = 110.0; // per-station cap; worst-case co-add 2x < cell/2
+    private static final double EDGE_MID_DAMP              = 0.75;  // extra damp on interior stations vs nodes
+    /** {@link #edgeMidShiftCenti} "not yet computed" sentinel. */
+    private static final int EDGE_MID_NOT_COMPUTED = Integer.MIN_VALUE;
+
     // --- Fine-floor profile (monotone, terrain-following water surface) ---
     /**
      * Provider-injected probe of the real (smoothed fine) ground block Y at a world position. Lets the
@@ -194,6 +211,11 @@ public final class RiverRouting {
     /** Lazy per-node lateral valley shift in 1/100 block (along the left flow normal), {@link #SHIFT_NOT_COMPUTED}
      *  until computed. Benign data race: a recompute yields the identical deterministic value. */
     private final int[] nodeShiftCenti;
+    /** Lazy per-edge-interior-station lateral shift in 1/100 block, {@link #EDGE_MID_NOT_COMPUTED} until computed.
+     *  Sized {@code rows*cols*EDGE_INTERIOR_STATIONS}; keyed {@code i*EDGE_INTERIOR_STATIONS + (j-1)} where the
+     *  edge is identified by its SOURCE node {@code i} (valid since every call site uses {@code d == down[i]}).
+     *  Benign data race: a recompute yields the identical deterministic value. */
+    private final int[] edgeMidShiftCenti;
 
     /**
      * @param elevation     row-major elevation grid in metres ({@code rows*cols} entries)
@@ -233,9 +255,11 @@ public final class RiverRouting {
         this.rawFloorY = new int[rows * cols];
         this.monoFloorY = new int[rows * cols];
         this.nodeShiftCenti = new int[rows * cols];
+        this.edgeMidShiftCenti = new int[rows * cols * EDGE_INTERIOR_STATIONS];
         java.util.Arrays.fill(this.rawFloorY, FLOOR_NOT_COMPUTED);
         java.util.Arrays.fill(this.monoFloorY, FLOOR_NOT_COMPUTED);
         java.util.Arrays.fill(this.nodeShiftCenti, SHIFT_NOT_COMPUTED);
+        java.util.Arrays.fill(this.edgeMidShiftCenti, EDGE_MID_NOT_COMPUTED);
         fillDepressions();
         computeFlowDirections();
         computeAccumulation();
@@ -511,6 +535,29 @@ public final class RiverRouting {
     }
 
     /**
+     * Lazy/cached lateral valley shift (blocks, signed along {@code (nx,nz)}) for interior station {@code j}
+     * of edge {@code i -> d}. The base point + normal are passed in (computed by {@link #edgeStation} from the
+     * edge's already-resolved endpoints) so this NEVER calls {@link #dispNode}/{@link #projectToSplineEdge} ->
+     * no recursion. Cached only when {@code d == down[i]} (the edge's true identity); a non-canonical {@code d}
+     * computes fresh rather than aliasing another edge's slot.
+     */
+    private double edgeMidShift(int i, int d, int j, double bx, double bz, double nx, double nz) {
+        boolean cacheable = (d == down[i]);
+        int slot = i * EDGE_INTERIOR_STATIONS + (j - 1);
+        if (cacheable) {
+            int cached = edgeMidShiftCenti[slot];
+            if (cached != EDGE_MID_NOT_COMPUTED) {
+                return cached / 100.0;
+            }
+        }
+        int v = valleySeekCenti(bx, bz, nx, nz, MAX_EDGE_MID_SHIFT_BLOCKS, EDGE_MID_DAMP);
+        if (cacheable) {
+            edgeMidShiftCenti[slot] = v; // atomic int write; benign race -> identical deterministic value
+        }
+        return v / 100.0;
+    }
+
+    /**
      * Compute node {@code n}'s lateral valley shift in 1/100 block. A pure function of (world cell, fine
      * terrain, seed) -> deterministic and seam-consistent (the same world node yields the same shift in any
      * region). MUST NOT call {@link #dispNode} (which calls back here via {@link #tangentAt} -> recursion);
@@ -540,12 +587,29 @@ public final class RiverRouting {
             return 0; // isolated node: no flow direction -> no normal to shift along
         }
         double nx = -tz / tl, nz = tx / tl; // left-hand normal (matches dispNode)
+        return valleySeekCenti(bx, bz, nx, nz, MAX_NODE_SHIFT_BLOCKS, 1.0);
+    }
 
+    /**
+     * Core valley-seek shared by the per-node ({@link #computeNodeShiftCenti}) and per-edge-interior
+     * ({@link #edgeMidShift}) paths: given a base world point and a UNIT lateral normal {@code (nx,nz)},
+     * return the lateral shift in 1/100 block (signed along the normal) toward the lowest nearby fine floor.
+     * A cheap 2-probe relief gate returns 0 on flats first; the raw move is clamped to {@code maxShiftBlocks}
+     * then scaled by the relief ramp, {@link #SHIFT_DAMP}, and {@code extraDamp} (1.0 for nodes; &lt;1 to tame
+     * interior stations). Pure: touches only the injected {@link FineFloorSampler} + {@link #smoothstep}, so it
+     * never re-enters {@link #dispNode}/{@link #tangentAt}/{@link #projectToSplineEdge} -> the call graph is a DAG.
+     */
+    private int valleySeekCenti(double bx, double bz, double nx, double nz,
+                                double maxShiftBlocks, double extraDamp) {
+        FineFloorSampler s = fineFloorSampler;
+        if (s == null) {
+            return 0;
+        }
         int f0 = s.sampleFloorY(bx, bz);
         if (f0 == UNKNOWN_FLOOR_Y) {
             return 0; // no fine ground here -> keep the coarse path
         }
-        // Relief gate: only run the full search where a side is meaningfully lower than the node's own floor.
+        // Relief gate: only run the full search where a side is meaningfully lower than the base floor.
         int fL = s.sampleFloorY(bx + nx * SHIFT_PROBE_SPAN_BLOCKS, bz + nz * SHIFT_PROBE_SPAN_BLOCKS);
         int fR = s.sampleFloorY(bx - nx * SHIFT_PROBE_SPAN_BLOCKS, bz - nz * SHIFT_PROBE_SPAN_BLOCKS);
         int sideMin = f0;
@@ -568,13 +632,13 @@ public final class RiverRouting {
             }
         }
         if (bestK == 0) {
-            return 0; // the node already sits at the local valley floor
+            return 0; // already sits at the local valley floor
         }
         double shift = bestK * SHIFT_STEP_BLOCKS;
-        if (shift > MAX_NODE_SHIFT_BLOCKS) shift = MAX_NODE_SHIFT_BLOCKS;
-        if (shift < -MAX_NODE_SHIFT_BLOCKS) shift = -MAX_NODE_SHIFT_BLOCKS;
+        if (shift > maxShiftBlocks) shift = maxShiftBlocks;
+        if (shift < -maxShiftBlocks) shift = -maxShiftBlocks;
         double relief01 = smoothstep(0.0, RELIEF_FULL_BLOCKS, f0 - bestFloor);
-        shift *= relief01 * SHIFT_DAMP; // damp for coherence: lean toward the valley, don't snap onto it
+        shift *= relief01 * SHIFT_DAMP * extraDamp; // damp for coherence: lean toward the valley, don't snap onto it
         return (int) Math.round(shift * 100.0);
     }
 
@@ -738,12 +802,61 @@ public final class RiverRouting {
     }
 
     /**
+     * Smoothstep-tent weight for interior station {@code j} (1..{@link #EDGE_INTERIOR_STATIONS}) at edge
+     * parameter {@code t} in [0,1]: 1 at the station knot {@code t=j/(M+1)}, ramping to 0 (with ZERO slope)
+     * at the two neighbouring knots and beyond. Only two stations are ever nonzero on a sub-interval and each
+     * has zero slope at every knot, so the summed lateral field is C1 across knots; and because the weight is
+     * 0 with 0 slope at {@code t=0} and {@code t=1}, the endpoint Hermite (and thus node C1) stays untouched.
+     */
+    private static double edgeBumpWeight(int j, double t) {
+        double inv = 1.0 / (EDGE_INTERIOR_STATIONS + 1);
+        double tjm = (j - 1) * inv; // knot below
+        double tj  = j       * inv; // this station's knot
+        double tjp = (j + 1) * inv; // knot above
+        if (t <= tjm || t >= tjp) {
+            return 0.0;
+        }
+        return (t <= tj) ? smoothstep(tjm, tj, t) : 1.0 - smoothstep(tj, tjp, t);
+    }
+
+    /**
+     * Resolve interior station {@code j} of edge {@code i -> d}: the base point on the endpoint Hermite at
+     * {@code t=j/(M+1)}, its UNIT left normal (from the analytic Hermite derivative -- same left-hand
+     * convention as {@link #dispNode}), and the cached valley shift there. {@code p1,p2,m1,m2} are the edge's
+     * already-resolved displaced endpoints + tangents. Writes {@code out = {baseX, baseZ, nx, nz, shiftBlocks}}.
+     */
+    private void edgeStation(int i, int d, int j, double[] p1, double[] p2, double[] m1, double[] m2, double[] out) {
+        double t = j / (double) (EDGE_INTERIOR_STATIONS + 1);
+        double t2 = t * t, t3 = t2 * t;
+        double h00 = 2 * t3 - 3 * t2 + 1, h10 = t3 - 2 * t2 + t, h01 = -2 * t3 + 3 * t2, h11 = t3 - t2;
+        double bx = h00 * p1[0] + h10 * m1[0] + h01 * p2[0] + h11 * m2[0];
+        double bz = h00 * p1[1] + h10 * m1[1] + h01 * p2[1] + h11 * m2[1];
+        // Analytic Hermite derivative -> downstream tangent -> left-hand normal.
+        double d00 = 6 * t2 - 6 * t, d10 = 3 * t2 - 4 * t + 1, d01 = -6 * t2 + 6 * t, d11 = 3 * t2 - 2 * t;
+        double dx = d00 * p1[0] + d10 * m1[0] + d01 * p2[0] + d11 * m2[0];
+        double dz = d00 * p1[1] + d10 * m1[1] + d01 * p2[1] + d11 * m2[1];
+        double dl = Math.sqrt(dx * dx + dz * dz);
+        double nx = 0.0, nz = 0.0, sj = 0.0;
+        if (dl > 1e-9) {
+            nx = -dz / dl;
+            nz = dx / dl; // left-hand normal to the downstream tangent (matches dispNode L698)
+            sj = edgeMidShift(i, d, j, bx, bz, nx, nz);
+        }
+        out[0] = bx;
+        out[1] = bz;
+        out[2] = nx;
+        out[3] = nz;
+        out[4] = sj;
+    }
+
+    /**
      * Project a world column onto the SMOOTH centreline of node edge {@code i -> d}: a cubic Hermite
      * (Catmull-Rom) through the meander-displaced nodes, using the consistent per-node tangents from
-     * {@link #tangentAt}. The curve flows through both endpoints with matching slope, so consecutive
-     * edges join seamlessly — no kinks, no overlapping/under-shooting "line-tool" artefacts, just a
-     * curve. It is tessellated into {@link #SPLINE_STEPS} sub-segments and the column projected onto
-     * the nearest one.
+     * {@link #tangentAt}, PLUS additive interior valley-seek bumps ({@link #edgeStation}/{@link #edgeBumpWeight})
+     * that bend the curve toward lower ground BETWEEN the nodes without disturbing the endpoints or their
+     * tangents. The curve flows through both endpoints with matching slope, so consecutive edges join
+     * seamlessly — no kinks, no overlapping/under-shooting "line-tool" artefacts, just a curve. It is
+     * tessellated into {@link #SPLINE_STEPS} sub-segments and the column projected onto the nearest one.
      *
      * @return {distance-in-blocks, t, nearestX, nearestZ, tangentX, tangentZ} with t in [0,1] the position
      *         ALONG edge i-&gt;d (so the caller's elevation / ocean-distance lerps stay monotonic downstream
@@ -757,6 +870,17 @@ public final class RiverRouting {
         dispNode(d, p2);
         tangentAt(i, m1);
         tangentAt(d, m2);
+
+        // Resolve the interior valley-seek stations ONCE (each cached per edge). They bend the centreline
+        // around a hill BETWEEN the nodes via the additive lateral bump field L(t) added in the loop below.
+        double[][] st = new double[EDGE_INTERIOR_STATIONS][5];
+        boolean anyShift = false;
+        for (int j = 1; j <= EDGE_INTERIOR_STATIONS; j++) {
+            edgeStation(i, d, j, p1, p2, m1, m2, st[j - 1]);
+            if (st[j - 1][4] != 0.0) {
+                anyShift = true;
+            }
+        }
 
         double bestDist = Double.MAX_VALUE;
         double bestT = 0.0;
@@ -772,6 +896,20 @@ public final class RiverRouting {
             double h11 = t3 - t2;
             double cx = h00 * p1[0] + h10 * m1[0] + h01 * p2[0] + h11 * m2[0];
             double cz = h00 * p1[1] + h10 * m1[1] + h01 * p2[1] + h11 * m2[1];
+            if (anyShift) {
+                // L(t) = sum_j bumpWeight_j(t) * shift_j * normal_j -- purely lateral; never touches t, so the
+                // downstream elevation / ocean-distance lerps (keyed on bestT) stay byte-identical & monotone.
+                for (int j = 1; j <= EDGE_INTERIOR_STATIONS; j++) {
+                    double w = edgeBumpWeight(j, t);
+                    if (w == 0.0) {
+                        continue;
+                    }
+                    double[] sj = st[j - 1];
+                    double off = w * sj[4];
+                    cx += off * sj[2];
+                    cz += off * sj[3];
+                }
+            }
             double[] sub = projectToSegment(px, pz, prevX, prevZ, cx, cz);
             if (sub[0] < bestDist) {
                 bestDist = sub[0];
@@ -803,4 +941,48 @@ public final class RiverRouting {
     public double nodeShiftAt(int r, int c) { return nodeShift(idx(r, c)); }
     public double[] baseNodeAt(int r, int c) { return new double[] { nodeWorldX(r, c), nodeWorldZ(r, c) }; }
     public double[] dispNodeAt(int r, int c) { double[] o = new double[2]; dispNode(idx(r, c), o); return o; }
+    /** Signed valley shift (blocks) of interior station {@code j} (1..{@link #EDGE_INTERIOR_STATIONS}) of the
+     *  edge leaving node (r,c); 0 if the node has no downstream. Test-only introspection. */
+    public double edgeMidShiftAt(int r, int c, int j) {
+        int i = idx(r, c), d = down[i];
+        if (d < 0) return 0.0;
+        double[] p1 = new double[2], p2 = new double[2], m1 = new double[2], m2 = new double[2], out = new double[5];
+        dispNode(i, p1); dispNode(d, p2); tangentAt(i, m1); tangentAt(d, m2);
+        edgeStation(i, d, j, p1, p2, m1, m2, out);
+        return out[4];
+    }
+    /** World position of interior station {@code j} AFTER its valley shift (base Hermite point + shift*normal),
+     *  i.e. the centreline control point at the station knot. Test-only introspection. */
+    public double[] dispEdgeMidAt(int r, int c, int j) {
+        int i = idx(r, c), d = down[i];
+        double[] p1 = new double[2];
+        if (d < 0) { dispNode(i, p1); return new double[] { p1[0], p1[1] }; }
+        double[] p2 = new double[2], m1 = new double[2], m2 = new double[2], out = new double[5];
+        dispNode(i, p1); dispNode(d, p2); tangentAt(i, m1); tangentAt(d, m2);
+        edgeStation(i, d, j, p1, p2, m1, m2, out);
+        return new double[] { out[0] + out[4] * out[2], out[1] + out[4] * out[3] };
+    }
+    /** Test-only: the centreline curve point C(t) of the edge leaving (r,c) at {@code t} in [0,1] -- a faithful
+     *  mirror of {@link #projectToSplineEdge}'s curve (endpoint Hermite + interior bumps). Used by the offline
+     *  self-test to verify endpoint-exactness and C1 continuity across nodes. Keep in sync with that loop. */
+    public double[] centrelinePointAt(int r, int c, double t) {
+        int i = idx(r, c), d = down[i];
+        double[] p1 = new double[2];
+        if (d < 0) { dispNode(i, p1); return new double[] { p1[0], p1[1] }; }
+        double[] p2 = new double[2], m1 = new double[2], m2 = new double[2];
+        dispNode(i, p1); dispNode(d, p2); tangentAt(i, m1); tangentAt(d, m2);
+        double[][] st = new double[EDGE_INTERIOR_STATIONS][5];
+        for (int j = 1; j <= EDGE_INTERIOR_STATIONS; j++) edgeStation(i, d, j, p1, p2, m1, m2, st[j - 1]);
+        double t2 = t * t, t3 = t2 * t;
+        double h00 = 2 * t3 - 3 * t2 + 1, h10 = t3 - 2 * t2 + t, h01 = -2 * t3 + 3 * t2, h11 = t3 - t2;
+        double cx = h00 * p1[0] + h10 * m1[0] + h01 * p2[0] + h11 * m2[0];
+        double cz = h00 * p1[1] + h10 * m1[1] + h01 * p2[1] + h11 * m2[1];
+        for (int j = 1; j <= EDGE_INTERIOR_STATIONS; j++) {
+            double w = edgeBumpWeight(j, t);
+            double[] s = st[j - 1];
+            cx += w * s[4] * s[2];
+            cz += w * s[4] * s[3];
+        }
+        return new double[] { cx, cz };
+    }
 }
