@@ -47,11 +47,15 @@ public final class RiverRouting {
          *  the sky) rather than a thin-roof stretch mid-corridor. */
         public final double tangentX;
         public final double tangentZ;
+        /** Monotone fine valley-floor block Y at the nearest centreline point ({@link #UNKNOWN_FLOOR_Y} if
+         *  no fine data). The provider seats the water surface on this so it follows the ground without
+         *  terracing across the width or rising downstream. */
+        public final int fineFloorY;
 
         Sample(boolean inChannel, double waterSurfaceMeters, double bedMeters,
                double distanceBlocks, double halfWidthBlocks, double flowStrength,
                double oceanDistanceBlocks, double nearestX, double nearestZ,
-               double tangentX, double tangentZ) {
+               double tangentX, double tangentZ, int fineFloorY) {
             this.inChannel = inChannel;
             this.waterSurfaceMeters = waterSurfaceMeters;
             this.bedMeters = bedMeters;
@@ -63,9 +67,10 @@ public final class RiverRouting {
             this.nearestZ = nearestZ;
             this.tangentX = tangentX;
             this.tangentZ = tangentZ;
+            this.fineFloorY = fineFloorY;
         }
 
-        static final Sample NONE = new Sample(false, 0, 0, Double.MAX_VALUE, 0, 0, -1, 0, 0, 0, 0);
+        static final Sample NONE = new Sample(false, 0, 0, Double.MAX_VALUE, 0, 0, -1, 0, 0, 0, 0, UNKNOWN_FLOOR_Y);
     }
 
     // 8-neighbour offsets (E, NE, N, NW, W, SW, S, SE).
@@ -103,6 +108,39 @@ public final class RiverRouting {
     /** Sub-segments one node-to-node edge's smooth centreline is tessellated into for point projection. */
     private static final int SPLINE_STEPS = 24;
 
+    // --- Fine-floor profile (monotone, terrain-following water surface) ---
+    /**
+     * Provider-injected probe of the real (smoothed fine) ground block Y at a world position. Lets the
+     * water surface sit ON the fine valley floor instead of the over-predicting coarse map, while
+     * RiverRouting stays MC-free. Used to build a MONOTONE per-node floor (see {@link #monoFloorY(int)})
+     * sampled at the centreline -- replacing the old per-column clamp that made the water terrace sideways
+     * and climb back uphill out of every hollow.
+     */
+    public interface FineFloorSampler {
+        /** Smoothed fine ground block Y at a world position, or {@link #UNKNOWN_FLOOR_Y} if unavailable. */
+        int sampleFloorY(double worldX, double worldZ);
+    }
+    /** Sampler "no data" value: the provider keeps the coarse profile (falls back to its per-column clamp). */
+    public static final int UNKNOWN_FLOOR_Y = Integer.MIN_VALUE + 1;
+    /** Lazy-cache "not yet computed" sentinel (distinct from {@link #UNKNOWN_FLOOR_Y}). */
+    private static final int FLOOR_NOT_COMPUTED = Integer.MIN_VALUE;
+    /**
+     * How many nodes downstream the monotone fold looks to guarantee the floor descends. Bounds the fine
+     * look-ahead (each step ~one cell), so a cold query forces at most ~this many fine tiles ahead. The
+     * floor is exactly monotone within the window; across a window edge it can step up by at most one
+     * cell's terrain change -- i.e. only every ~WINDOW*cellSize blocks (kilometres, imperceptible in view).
+     * Lower to cut the look-ahead / perf cost; raise for longer-range monotonicity.
+     */
+    private static final int MONO_WINDOW_NODES = 4;
+    /**
+     * Floor rise per node-step upstream (blocks) folded into the monotone max. 0 = a pure running-max:
+     * flat reaches stay FLAT (no spurious lift -- the monotone COARSE envelope already provides global
+     * descent), and the floor only rises to fill behind a genuine downstream sill (a pool). Raise above 0
+     * only to force a guaranteed minimum downstream slope -- but note each block here lifts a flat reach by
+     * WINDOW blocks, re-introducing a perch, so keep it 0 unless still water visibly fails to read as a river.
+     */
+    private static final int MONO_PER_STEP_RISE = 0;
+
     private final int rows;
     private final int cols;
     private final int cellSize;
@@ -123,6 +161,14 @@ public final class RiverRouting {
     private final double widthPerSqrtFlow; // blocks added per sqrt(accumulation)
     private final double channelDepth;     // metres carved below the water surface
     private final double waterBelowTerrain; // metres the water sits below the node terrain
+
+    /** Injected fine-ground sampler (null until set by the provider); see {@link FineFloorSampler}. */
+    private volatile FineFloorSampler fineFloorSampler;
+    /** Lazy per-node raw fine floor (block Y), {@link #FLOOR_NOT_COMPUTED} until probed. Benign data race:
+     *  a recompute yields the identical deterministic value and the heightmap fetch is itself cached/deduped. */
+    private final int[] rawFloorY;
+    /** Lazy per-node MONOTONE fine floor (block Y) -- the windowed-descending fold of {@link #rawFloorY}. */
+    private final int[] monoFloorY;
 
     /**
      * @param elevation     row-major elevation grid in metres ({@code rows*cols} entries)
@@ -159,6 +205,10 @@ public final class RiverRouting {
         this.up = new int[rows * cols];
         this.accum = new float[rows * cols];
         this.distToOcean = new float[rows * cols];
+        this.rawFloorY = new int[rows * cols];
+        this.monoFloorY = new int[rows * cols];
+        java.util.Arrays.fill(this.rawFloorY, FLOOR_NOT_COMPUTED);
+        java.util.Arrays.fill(this.monoFloorY, FLOOR_NOT_COMPUTED);
         fillDepressions();
         computeFlowDirections();
         computeAccumulation();
@@ -359,6 +409,58 @@ public final class RiverRouting {
         return baseHalfWidth + widthPerSqrtFlow * Math.sqrt(Math.max(0.0, accumulation));
     }
 
+    /** Inject the fine-ground sampler (provider-side). Call once after construction, before queries. */
+    public void setFineFloorSampler(FineFloorSampler sampler) {
+        this.fineFloorSampler = sampler;
+    }
+
+    /** Lazy, cached raw fine floor (block Y) at node n's base world position; UNKNOWN if no sampler/data. */
+    private int rawFloorY(int n) {
+        int cached = rawFloorY[n];
+        if (cached != FLOOR_NOT_COMPUTED) {
+            return cached;
+        }
+        FineFloorSampler s = fineFloorSampler;
+        int v = (s == null) ? UNKNOWN_FLOOR_Y
+                : s.sampleFloorY(nodeWorldX(n / cols, n % cols), nodeWorldZ(n / cols, n % cols));
+        rawFloorY[n] = v; // atomic int write; benign race (identical deterministic value, fetch is deduped)
+        return v;
+    }
+
+    /**
+     * Lazy, cached MONOTONE fine floor (block Y) at node n: the windowed-descending fold
+     * {@code max over j in [0, MONO_WINDOW_NODES] of rawFloorY(d_j) + j*MONO_PER_STEP_RISE} down the flow
+     * chain (d_0 = n). Guarantees the floor never sits below a point further downstream within the window,
+     * so the water surface seated on it cannot flow uphill (and pools where the floor dips behind a sill).
+     * Returns UNKNOWN if any probed node lacks fine data, so the provider keeps the coarse profile there.
+     */
+    private int monoFloorY(int n) {
+        int cached = monoFloorY[n];
+        if (cached != FLOOR_NOT_COMPUTED) {
+            return cached;
+        }
+        int best = Integer.MIN_VALUE;
+        int cur = n;
+        for (int j = 0; j <= MONO_WINDOW_NODES; j++) {
+            int raw = rawFloorY(cur);
+            if (raw == UNKNOWN_FLOOR_Y) {
+                monoFloorY[n] = UNKNOWN_FLOOR_Y;
+                return UNKNOWN_FLOOR_Y;
+            }
+            int lifted = raw + j * MONO_PER_STEP_RISE;
+            if (lifted > best) {
+                best = lifted;
+            }
+            int d = down[cur];
+            if (d < 0 || !isRiverCell(d)) {
+                break; // reached the sea / region edge / a non-river sink
+            }
+            cur = d;
+        }
+        monoFloorY[n] = best; // atomic int write; benign race
+        return best;
+    }
+
     /**
      * Query the river state at a world column.
      *
@@ -395,8 +497,15 @@ public final class RiverRouting {
                     double di = distToOcean[i];
                     double dd = distToOcean[d];
                     double oceanDist = (di < 0f || dd < 0f) ? -1.0 : lerp(di, dd, t);
+                    // Monotone fine valley floor at the nearest centreline point: lerp the per-node monotone
+                    // floor along this edge. UNKNOWN if either endpoint lacks fine data (provider falls back).
+                    int fi = monoFloorY(i);
+                    int fd = monoFloorY(d);
+                    int floorY = (fi == UNKNOWN_FLOOR_Y || fd == UNKNOWN_FLOOR_Y)
+                            ? UNKNOWN_FLOOR_Y
+                            : (int) Math.round(lerp(fi, fd, t));
                     best = new Sample(dist <= halfWidth, water, bed, dist, halfWidth, flow, oceanDist,
-                            proj[2], proj[3], proj[4], proj[5]);
+                            proj[2], proj[3], proj[4], proj[5], floorY);
                 }
             }
         }
@@ -566,4 +675,6 @@ public final class RiverRouting {
     public float accumAt(int r, int c) { return accum[idx(r, c)]; }
     public int downAt(int r, int c) { return down[idx(r, c)]; }
     public boolean riverAt(int r, int c) { return isRiverCell(idx(r, c)); }
+    public int rawFloorYAt(int r, int c) { return rawFloorY(idx(r, c)); }
+    public int monoFloorYAt(int r, int c) { return monoFloorY(idx(r, c)); }
 }
