@@ -464,33 +464,21 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             if (ceilY < waterSurfaceY + CEIL_MIN_HEADROOM) ceilY = waterSurfaceY + CEIL_MIN_HEADROOM;
 
             if (s.distanceBlocks > tunnelHalf) {
-                // CAVE-MOUTH DOME. Outside the bore the mountain face would be left as a vertical
-                // columnar plug (user: "make the cave entrances and exits hills shaped like an upside
-                // down bowl"). Where the roof is THIN -- near an entrance/exit, not deep under the
-                // mountain -- round that plug into a dome: an OPEN-SKY carve whose surface rises from the
-                // cave-opening height at the bore rim, along a convex dome-flank curve, up to the natural
-                // terrain, with erosion noise so the face isn't a smooth machined slope. Deep tunnels
-                // (thick roof) get no dome -> solid rock, so the cave interiors are preserved. The
-                // foundation pass biome-skins the result, so the plug becomes a grassy/snowy rounded hill.
-                double domeFade = 1.0 - over / DOME_OVER_FADE;     // 1 at a thin-roof mouth, 0 deep inside
-                if (domeFade <= 0.0) {
-                    return null; // deep under the mountain: solid rock, keep the cave roofed
-                }
-                int mouthY = ceilY + DOME_RIM_LIP;                 // dome meets the cave opening at the roof line
-                int domeHeight = fineSurfaceY - mouthY;            // plug height standing above the opening
-                if (domeHeight <= 0) {
-                    return null; // nothing protruding to round
-                }
-                double domeReach = Math.min(DOME_MAX_REACH, DOME_REACH_PER_HEIGHT * domeHeight) * domeFade;
-                double d = s.distanceBlocks - tunnelHalf;
-                if (d > domeReach) {
-                    return null; // beyond the dome: undisturbed natural terrain
-                }
-                double t = domeReach > 1e-6 ? d / domeReach : 1.0; // 0 at the bore rim, 1 at the dome edge
-                double domeProfile = 1.0 - (1.0 - t) * (1.0 - t);  // convex dome flank: steep at the rim, leveling out
-                int domeSurfaceY = mouthY + (int) Math.round(domeProfile * domeHeight
-                        + EROSION_DEPTH * erosionNoise(blockX, blockZ) * t); // erosion grows outward (clean rim)
-                return new RiverColumn(waterSurfaceY, domeSurfaceY); // OPEN-SKY dry rounded hill
+                // BURIED OUTSIDE THE BORE. Everything beyond the tunnel half-width is left as solid natural
+                // rock (return null), so a river-cave stays fully ROOFED along its whole length and is
+                // INVISIBLE from the surface / on the map until the terrain itself drops away. The river
+                // EMERGES naturally downstream, where the fine roof falls below TUNNEL_ROOF_THRESHOLD and the
+                // column flips to the open-cut regime below -- a real cave mouth in the hillside right there.
+                //
+                // This deliberately REMOVES the old open-sky "cave-mouth dome". That dome carved the plug
+                // beside the bore down into an OPEN bowl wherever the centreline roof sat in the ~24-56 band
+                // -- which is most of a coarse-routed mountain crossing -- so it ran a continuous open trench
+                // alongside the buried river and drew the cave on the overworld map as a hard line (user:
+                // "i dont ever want to see that line... i shouldn't know there's a cave river on my map until
+                // it emerges"). It was also the striated stone bowls flanking the channel. Keeping the cave
+                // roofed is the fix. A LOCALIZED mouth-only rounding (fired only at the true longitudinal
+                // opening, not across the whole corridor) can be re-added later if bare mouths read too abrupt.
+                return null;
             }
 
             // Wide-U cross-section: ONE parabola for the solid floor across the whole bore -- deepest at
