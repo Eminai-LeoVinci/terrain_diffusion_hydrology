@@ -402,27 +402,27 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             }
         }
 
-        // FINE-HEIGHT CLAMP (terrain-following, step 1). The surface so far comes only from the COARSE
-        // map, which over-predicts local height in rough terrain -> the smooth coarse surface can sit
-        // well ABOVE the real fine ground and the river hangs in the air / perches (worst in dense
-        // forest and on flats, where it's most visible). Pull the surface down toward the local FINE ML
-        // terrain -- the SAME bare-ground heightmap the chunks are built from and the fluid picker
-        // reads (trees are features placed LATER; they are NOT in this height, so canopy can't inflate
-        // it), BOX-SMOOTHED first (see sampleFineSurfaceY) so the heightmap's high-frequency noise is
-        // NOT stamped onto the water -- and seat it RIVER_INCISION_BLOCKS below local grade so the
-        // channel always sits IN the ground, contained by a small bank, instead of spilling. This only
-        // ever LOWERS the surface (a min), so the descent to the sea stays downhill and no river is lifted.
+        // MONOTONE FINE-FLOOR CLAMP (terrain-following). The surface so far comes only from the COARSE map,
+        // which over-predicts local height -> the smooth coarse surface sits ABOVE the real fine ground and
+        // the river perches. Pull it down onto the fine valley floor. CRITICAL: use the routing's MONOTONE
+        // per-node floor sampled at the CENTRELINE (s.fineFloorY) -- one value lerped along the centreline,
+        // NOT the per-column fine grade. The old per-column clamp varied across the channel (water TERRACED
+        // sideways) and followed the bumpy ground up/down (water climbed back UPHILL out of every hollow =
+        // "flowing the wrong direction", user). The monotone centreline floor is flat across the width and
+        // never rises downstream. Only ever LOWERS the coarse surface (a min of two monotone-descending
+        // values stays monotone). The per-column grade is still computed below -- it feeds roofHeight (the
+        // cave decision) and the gulf stop, and is the FALLBACK seat where the routing had no fine data yet.
         FineStats fineStats = (fineTile != null)
                 ? sampleFineStats(fineTile, blockX, blockZ, FINE_SMOOTH_RADIUS)
                 : null;
         int fineSurfaceY = (fineStats != null) ? fineStats.gradeY : UNKNOWN_SURFACE_Y;
-        if (fineSurfaceY != UNKNOWN_SURFACE_Y) {
-            // VALLEY INCISION (anti-perch / anti-"lift"): seat the channel below the smooth grade by a
-            // relief-scaled amount so where the ground has relief (slopes/dips) the river cuts DOWN into it
-            // -- an incised channel -- instead of perching on top and making the foundation build a stone
-            // embankment up to the water. relief ~0 on flats => no change (no over-incision, no round-10
-            // noise regression). Lowering the seat also RAISES roofHeight below, so a steep crossing is more
-            // likely to bore a cave (which the user loves) than open-cut a jagged canyon. Only ever LOWERS.
+        if (s.fineFloorY != RiverRouting.UNKNOWN_FLOOR_Y) {
+            int seatedY = s.fineFloorY - RIVER_INCISION_BLOCKS;
+            if (seatedY < waterSurfaceY) {
+                waterSurfaceY = seatedY;
+            }
+        } else if (fineSurfaceY != UNKNOWN_SURFACE_Y) {
+            // FALLBACK (routing had no fine tile for this edge yet): the old per-column relief-incised seat.
             int valleyDrop = (int) Math.round(Math.min(VALLEY_MAX_DROP, VALLEY_BIAS * fineStats.relief));
             int seatedY = fineSurfaceY - RIVER_INCISION_BLOCKS - valleyDrop;
             if (seatedY < waterSurfaceY) {
@@ -674,6 +674,24 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         } catch (Exception e) {
             return null; // never block worldgen on a probe failure
         }
+    }
+
+    /**
+     * {@link RiverRouting.FineFloorSampler}: smoothed fine ground block Y at a world position (the same
+     * box-averaged datum the water clamp/bank shaping use), or {@link RiverRouting#UNKNOWN_FLOOR_Y} if the
+     * tile/probe isn't available -- so the routing keeps the coarse profile rather than baking a wrong one.
+     * Injected per region in {@link #buildRegion}; the routing calls it once per river node and caches the
+     * result, so this forces at most a bounded number of fine tiles ahead along a river corridor.
+     */
+    private int sampleFloorYAtWorld(double worldX, double worldZ) {
+        int bx = (int) Math.round(worldX);
+        int bz = (int) Math.round(worldZ);
+        FineTile tile = fetchFineTile(bx, bz);
+        if (tile == null) {
+            return RiverRouting.UNKNOWN_FLOOR_Y;
+        }
+        int sy = sampleFineSurfaceY(tile, bx, bz, FINE_SMOOTH_RADIUS);
+        return (sy == UNKNOWN_SURFACE_Y) ? RiverRouting.UNKNOWN_FLOOR_Y : sy;
     }
 
     /**
@@ -1004,11 +1022,15 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         int originX = fc0 * cellSizeBlocks; // world block X of node [*, 0]
         int originZ = fr0 * cellSizeBlocks; // world block Z of node [0, *]
 
-        return new RiverRouting(
+        RiverRouting routing = new RiverRouting(
                 elevation, rows, cols, cellSizeBlocks, originX, originZ,
                 SEA_LEVEL_METERS, seed,
                 RIVER_THRESHOLD, BASE_HALF_WIDTH, WIDTH_PER_SQRT_FLOW,
                 0.0,  // channelDepth: handled in block space here, not in routing metres
                 0.0); // waterBelowTerrain: water inset applied in block space (WATER_INSET_BLOCKS)
+        // Seat the water surface on the real fine valley floor via a MONOTONE per-node profile (probed
+        // lazily at river nodes, cached). Keeps RiverRouting MC-free; see sampleFloorYAtWorld.
+        routing.setFineFloorSampler(this::sampleFloorYAtWorld);
+        return routing;
     }
 }
