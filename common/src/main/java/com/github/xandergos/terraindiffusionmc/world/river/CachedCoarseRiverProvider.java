@@ -149,6 +149,24 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     /** Cap on the relief-scaled valley incision, in blocks, so a cliff-edged datum window can't dig a chasm. */
     private static final double VALLEY_MAX_DROP = 10.0;
 
+    // --- Valley-following (nudge the channel onto the fine valley floor instead of riding a slope) ---
+    /**
+     * Half-range (blocks) of the PERPENDICULAR search the valley-following pass runs to find the local
+     * fine valley floor off the coarse centreline (see {@link #valleySnapShift}). Wide enough to reach a
+     * floor the smooth coarse map placed the centreline a slope away from; too wide just costs samples.
+     */
+    private static final double VALLEY_SNAP_SEARCH = 32.0;
+    /** Search samples taken on EACH side of the centre (step = SEARCH / SAMPLES). More = finer, costlier. */
+    private static final int VALLEY_SNAP_SAMPLES = 4;
+    /** Box-average radius (blocks) used to read the fine surface at each search point -- smooths out pits. */
+    private static final int VALLEY_SNAP_RADIUS = 5;
+    /** An off-centre floor must be at least this many blocks LOWER than the centre before the channel snaps to it. */
+    private static final int VALLEY_SNAP_MIN_DROP = 4;
+    /** Fraction of the way to the found valley floor the channel actually shifts (under 1 keeps it smooth). */
+    private static final double VALLEY_SNAP_FRACTION = 0.6;
+    /** Hard cap on the lateral shift, in blocks, so the channel only ever nudges -- never teleports. */
+    private static final double VALLEY_SNAP_MAX = 24.0;
+
     // --- River caves (bore through a mountain instead of open-cutting a canyon) ---
     /**
      * Blocks of (smoothed fine) rock that must loom above the river's water surface before the river
@@ -213,10 +231,16 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final double DOME_OVER_FADE = 10.0;
     /** The dome surface meets the cave opening this many blocks above the roof (a thin framing lip). */
     private static final int DOME_RIM_LIP = 1;
-    /** Horizontal dome reach per block of plug height above the opening (bigger = a wider, gentler dome). */
-    private static final double DOME_REACH_PER_HEIGHT = 2.2;
-    /** Cap on the dome's horizontal reach, in blocks. */
-    private static final double DOME_MAX_REACH = 56.0;
+    /**
+     * Horizontal dome reach per block of plug height above the opening (bigger = a wider, gentler arch).
+     * This is the LATERAL reach only -- it widens the feathered arch ACROSS a mouth so the entrance blends
+     * out into the hillside and eats any native rock septum left beside the bore (user: "feathered out...
+     * a nice arch"). It is independent of {@link #DOME_OVER_FADE} (the LONGITUDINAL gate), so widening it
+     * does NOT extend the dome along buried corridors -- the no-map-line win is untouched.
+     */
+    private static final double DOME_REACH_PER_HEIGHT = 3.2;
+    /** Cap on the dome's horizontal (lateral) reach, in blocks -- the widest a mouth arch feathers out. */
+    private static final double DOME_MAX_REACH = 72.0;
     /** Peak +/- erosion displacement of a carved cliff/dome face, in blocks (gouges/ledges, not a smooth slope). */
     private static final double EROSION_DEPTH = 3.0;
     /** Wall height (blocks) at which apron erosion reaches full strength -- short banks stay smooth, tall cliffs erode. */
@@ -343,7 +367,38 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // Generous early-out boundary: include the mouth flare so a widened delta near the coast is
         // never clipped by this cull (it only skips columns far outside any possible channel + bank).
         double bankOuter = halfWidth * (1.0 + MOUTH_FLARE_WIDEN) + BANK_TAPER_MAX_BLOCKS + BANK_EDGE_VARIATION;
-        if (s.distanceBlocks > bankOuter) {
+        // Pre-cull with the valley-snap margin: the effective channel can shift up to VALLEY_SNAP_MAX
+        // toward this column below, so a column just outside the static apron may still end up in range.
+        if (s.distanceBlocks > bankOuter + VALLEY_SNAP_MAX) {
+            return null;
+        }
+
+        // VALLEY-FOLLOWING: the coarse routing lays the centreline on the SMOOTH coarse map, which on
+        // real (fine) terrain often lands part-way up a slope rather than in the valley bottom -- so the
+        // channel perches (its DOWNHILL side drops off a steep native face, since a bank can't be carved
+        // below the pool without draining it) and a moderately tall side bores a cave at an awkward spot,
+        // stranding a native rock septum/pillar between the bore and the open cut. Nudge the EFFECTIVE
+        // channel centre toward the lowest nearby fine valley floor, measured PERPENDICULAR to the river
+        // (the normal is column->nearest, perpendicular to the centreline by the nearest-point property).
+        // De-perching seats the valley floor under the channel so BOTH banks are uphill (wide gentle
+        // aprons, no downhill cliff) and the thinner roof open-cuts instead of leaving a septum. The shift
+        // is bounded + fractional + drop-gated, so it only ever nudges toward a CLEAR lower floor and can
+        // never teleport the river or invent a channel on a flat (no lower floor => shift 0 => unchanged).
+        double nearestX = s.nearestX;
+        double nearestZ = s.nearestZ;
+        double distanceBlocks = s.distanceBlocks;
+        if (s.distanceBlocks > 1e-3) {
+            double nx = (blockX - s.nearestX) / s.distanceBlocks;
+            double nz = (blockZ - s.nearestZ) / s.distanceBlocks;
+            double shift = valleySnapShift(s.nearestX, s.nearestZ, nx, nz);
+            if (shift != 0.0) {
+                nearestX = s.nearestX + nx * shift;
+                nearestZ = s.nearestZ + nz * shift;
+                distanceBlocks = Math.abs(s.distanceBlocks - shift);
+            }
+        }
+        // Final cull against the EFFECTIVE distance (everything below keys off distanceBlocks/nearest*).
+        if (distanceBlocks > bankOuter) {
             return null;
         }
 
@@ -445,10 +500,10 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             // CHANNEL itself runs under high terrain. Sample the centreline point's OWN tile (cheap,
             // tile-cached) so a far centreline isn't mis-read by clamping to this column's tile.
             int centreRoof = roofHeight;
-            FineTile centreTile = fetchFineTile((int) Math.round(s.nearestX), (int) Math.round(s.nearestZ));
+            FineTile centreTile = fetchFineTile((int) Math.round(nearestX), (int) Math.round(nearestZ));
             if (centreTile != null) {
                 int centreSurfaceY = sampleFineSurfaceY(centreTile,
-                        (int) Math.round(s.nearestX), (int) Math.round(s.nearestZ), LOCAL_SURFACE_RADIUS);
+                        (int) Math.round(nearestX), (int) Math.round(nearestZ), LOCAL_SURFACE_RADIUS);
                 if (centreSurfaceY != UNKNOWN_SURFACE_Y) {
                     centreRoof = centreSurfaceY - waterSurfaceY;
                 }
@@ -468,7 +523,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             if (ceilY > maxCeilY) ceilY = maxCeilY;
             if (ceilY < waterSurfaceY + CEIL_MIN_HEADROOM) ceilY = waterSurfaceY + CEIL_MIN_HEADROOM;
 
-            if (s.distanceBlocks > tunnelHalf) {
+            if (distanceBlocks > tunnelHalf) {
                 // MOUTH-LOCALIZED CAVE-MOUTH ARCH. Outside the bore the mountain is solid rock so the cave
                 // stays ROOFED and INVISIBLE on the map (30/n) -- EXCEPT right at a mouth, where the rock
                 // above the opening is rounded down into a feathered arch that blends the cave entrance into
@@ -493,7 +548,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                     return null; // nothing protruding to round
                 }
                 double domeReach = Math.min(DOME_MAX_REACH, DOME_REACH_PER_HEIGHT * domeHeight) * domeFade;
-                double d = s.distanceBlocks - tunnelHalf;
+                double d = distanceBlocks - tunnelHalf;
                 if (d > domeReach) {
                     return null; // beyond the arch: undisturbed natural terrain
                 }
@@ -511,7 +566,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             // pass rebuilds this floor solid where a pre-existing cavern carved it away.)
             int headroom = ceilY - waterSurfaceY;
             int wallRise = Math.max(2, (int) Math.round(headroom * CAVE_WALL_HEIGHT_FRAC)); // rim height above water
-            double frac = tunnelHalf > 1e-6 ? s.distanceBlocks / tunnelHalf : 1.0;          // 0 centre, 1 bore edge
+            double frac = tunnelHalf > 1e-6 ? distanceBlocks / tunnelHalf : 1.0;          // 0 centre, 1 bore edge
             double bowl = -MAX_CHANNEL_DEPTH_BLOCKS
                     + Math.pow(frac, CAVE_WALL_EXP) * (MAX_CHANNEL_DEPTH_BLOCKS + wallRise);
             int caveBedY = waterSurfaceY + (int) Math.round(bowl);
@@ -538,11 +593,11 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         }
 
         int bedY;
-        if (s.distanceBlocks <= effHalfWidth) {
+        if (distanceBlocks <= effHalfWidth) {
             // Underwater channel: parabolic cross-section, deepest at the centreline (frac 0), rising to
             // the water surface at the bank edge (frac 1). Near the mouth effDepth shrinks toward 0 so
             // the bed lifts to sea level and blends into the seafloor instead of leaving a wall.
-            double frac = effHalfWidth > 1e-6 ? s.distanceBlocks / effHalfWidth : 1.0;
+            double frac = effHalfWidth > 1e-6 ? distanceBlocks / effHalfWidth : 1.0;
             int depthBlocks = (int) Math.round(effDepth * (1.0 - frac * frac));
             bedY = waterSurfaceY - Math.max(0, depthBlocks);
         } else {
@@ -566,7 +621,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                     : UNKNOWN_SURFACE_Y;
             int targetTopY = (localSurfaceY != UNKNOWN_SURFACE_Y)
                     ? localSurfaceY : waterSurfaceY + BANK_DEFAULT_WALL;
-            double over = s.distanceBlocks - effHalfWidth;
+            double over = distanceBlocks - effHalfWidth;
             if (targetTopY > waterSurfaceY) {
                 // Uphill cut: gentle wide rounded slope from the waterline lip up to the real ground.
                 int wallHeight = targetTopY - waterSurfaceY;
@@ -756,6 +811,56 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         } catch (Exception e) {
             return null; // never block worldgen on a probe failure
         }
+    }
+
+    /**
+     * Signed lateral shift (blocks, measured along the river normal {@code (nx, nz)}) that moves the
+     * channel centre toward the lowest nearby fine valley floor -- the valley-following pass in
+     * {@link #computeColumn}. Searches PERPENDICULAR to the river out to {@link #VALLEY_SNAP_SEARCH} on
+     * each side for the lowest box-smoothed fine surface, then returns {@link #VALLEY_SNAP_FRACTION} of
+     * the way toward it, capped at {@link #VALLEY_SNAP_MAX}. Returns 0 when no off-centre floor is at
+     * least {@link #VALLEY_SNAP_MIN_DROP} blocks lower than the centre (flats, or a channel already in
+     * the valley bottom), so well-placed rivers and flat ground are left exactly where routing put them.
+     * Pure + deterministic in its inputs, so the {@link ColumnCache} memo stays valid.
+     */
+    private double valleySnapShift(double nearestX, double nearestZ, double nx, double nz) {
+        FineTile t0 = fetchFineTile((int) Math.round(nearestX), (int) Math.round(nearestZ));
+        if (t0 == null) {
+            return 0.0;
+        }
+        int h0 = sampleFineSurfaceY(t0, (int) Math.round(nearestX), (int) Math.round(nearestZ), VALLEY_SNAP_RADIUS);
+        if (h0 == UNKNOWN_SURFACE_Y) {
+            return 0.0;
+        }
+        double step = VALLEY_SNAP_SEARCH / VALLEY_SNAP_SAMPLES;
+        int bestH = h0;
+        double bestT = 0.0;
+        for (int i = 1; i <= VALLEY_SNAP_SAMPLES; i++) {
+            for (int sgn = -1; sgn <= 1; sgn += 2) {
+                double tt = sgn * i * step;
+                int px = (int) Math.round(nearestX + nx * tt);
+                int pz = (int) Math.round(nearestZ + nz * tt);
+                FineTile t = fetchFineTile(px, pz);
+                if (t == null) {
+                    continue;
+                }
+                int h = sampleFineSurfaceY(t, px, pz, VALLEY_SNAP_RADIUS);
+                if (h != UNKNOWN_SURFACE_Y && h < bestH) {
+                    bestH = h;
+                    bestT = tt;
+                }
+            }
+        }
+        if (h0 - bestH < VALLEY_SNAP_MIN_DROP) {
+            return 0.0; // no clearly lower floor off-centre: leave the channel where routing put it
+        }
+        double shift = bestT * VALLEY_SNAP_FRACTION;
+        if (shift > VALLEY_SNAP_MAX) {
+            shift = VALLEY_SNAP_MAX;
+        } else if (shift < -VALLEY_SNAP_MAX) {
+            shift = -VALLEY_SNAP_MAX;
+        }
+        return shift;
     }
 
     /**
