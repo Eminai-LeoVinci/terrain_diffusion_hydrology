@@ -72,14 +72,19 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     /** Drainage accumulation (in cells) an edge needs before it counts as a river. Lower = more rivers. */
     private static final double RIVER_THRESHOLD = 40.0;
     /**
-     * Source-altitude clip: rivers only exist at/below this block-Y, so a river descending from a peak
-     * "turns on" only once it drops to this medium-altitude band and slithers down to the sea -- it never
-     * starts up in the mountains (user: "basic medium rivers that travel from medium world scale altitude").
-     * Expressed in block-Y (intuitive to tune; sea level = 63) and converted to coarse metres for the
-     * routing via the model resolution in the constructor. Lower = rivers begin nearer the lowlands; raise
-     * to let them start higher. Above this band there is simply no river (no high-mountain headwater cuts).
+     * Source-altitude clip: rivers only exist at/below this block-Y. ROUND-34 LESSON: an ABSOLUTE cap is a
+     * blunt instrument -- it truncates rivers running through perfectly good VALLEYS whose floor rises as it
+     * goes inland (a Y=150 valley floor between Y=250 peaks is a legit medium river, but a low cap chops it),
+     * so at 120 rivers were tiny coastal stubs. "Avoiding high terrain" is really about RELATIVE height
+     * (valley vs peak), which the cost routing's relief penalty already handles -- so this is now just a HIGH
+     * guard that excludes only extreme-peak headwater sources, set well above the inland valley-floor band to
+     * restore river length. Expressed in block-Y (intuitive; sea level = 63) and converted to coarse metres
+     * via the model resolution in the constructor. Lower for a stricter low-altitude-only feel (watch river
+     * length); raise to let sources sit higher. (A relief-based source gate -- only start where LOCAL relief
+     * is low, i.e. a real valley not a mountainside -- is the proper future lever if a tighter altitude feel
+     * is wanted without shortening rivers.)
      */
-    private static final int SOURCE_MAX_BLOCK_Y = 120;
+    private static final int SOURCE_MAX_BLOCK_Y = 220;
     /** Smallest-stream half-width, in blocks. */
     private static final double BASE_HALF_WIDTH = 3.0;
     /** Blocks of half-width added per sqrt(accumulation) — big rivers get wider. */
