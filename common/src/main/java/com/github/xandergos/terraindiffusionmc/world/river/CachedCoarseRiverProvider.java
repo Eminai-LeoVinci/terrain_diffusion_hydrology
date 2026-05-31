@@ -217,6 +217,20 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final double DOME_REACH_PER_HEIGHT = 2.2;
     /** Cap on the dome's horizontal reach, in blocks. */
     private static final double DOME_MAX_REACH = 56.0;
+    /**
+     * Longitudinal mouth gate. The cave-mouth arch opens the cap to the sky, which is only correct at a
+     * REAL mouth -- where the channel actually emerges. The centreline-roof MAGNITUDE alone cannot tell a
+     * true mouth from a thin-roof stretch mid-corridor (a buried river's roof dips through the dome band
+     * repeatedly under rolling/high terrain), so firing on magnitude carved open bowls into the cap
+     * wherever the roof thinned, feathering into the channel and worsening with relief (user: "feathers
+     * inward on the river itself, cutting into the cap"). Instead probe the centreline UP/DOWNSTREAM along
+     * the flow tangent: only round an arch where the (smoothed fine) roof over the centreline actually
+     * drops to <= {@link #TUNNEL_ROOF_THRESHOLD} within {@code MOUTH_PROBE_STEP*MOUTH_PROBE_COUNT} blocks
+     * (an opening is genuinely nearby). Raise the reach if mouths read too abruptly; lower it to tuck the
+     * arch tighter to the opening.
+     */
+    private static final double MOUTH_PROBE_STEP = 12.0;
+    private static final int MOUTH_PROBE_COUNT = 4;
     /** Peak +/- erosion displacement of a carved cliff/dome face, in blocks (gouges/ledges, not a smooth slope). */
     private static final double EROSION_DEPTH = 3.0;
     /** Wall height (blocks) at which apron erosion reaches full strength -- short banks stay smooth, tall cliffs erode. */
@@ -497,6 +511,17 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 if (d > domeReach) {
                     return null; // beyond the arch: undisturbed natural terrain
                 }
+                // LONGITUDINAL MOUTH GATE. domeFade (centreline-roof magnitude) localizes the arch to a
+                // THIN roof, but a buried river's centreline roof dips through that band repeatedly under
+                // rolling terrain -- so the arch carved open bowls into the cap mid-corridor, feathering
+                // into the channel (worse with relief = elevation). Only round an arch where the channel
+                // GENUINELY opens nearby: probe the centreline up/downstream and require the roof to drop
+                // to the open-cut threshold within reach. Otherwise keep the cap solid and the cave buried
+                // + invisible (30/n behaviour). This can only REPLACE a spurious bowl with solid rock --
+                // it never adds carving, so it cannot create a new artefact.
+                if (!nearCaveMouth(s.nearestX, s.nearestZ, s.tangentX, s.tangentZ, waterSurfaceY)) {
+                    return null;
+                }
                 double t = domeReach > 1e-6 ? d / domeReach : 1.0; // 0 at the bore rim, 1 at the arch edge
                 double domeProfile = 1.0 - (1.0 - t) * (1.0 - t);  // convex flank: steep at the rim, leveling out
                 int domeSurfaceY = mouthY + (int) Math.round(domeProfile * domeHeight
@@ -702,6 +727,45 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         } catch (Exception e) {
             return UNKNOWN_SURFACE_Y; // never block worldgen on a probe failure
         }
+    }
+
+    /**
+     * Whether the river's nearest centreline point is near a true cave MOUTH -- i.e. the (smoothed fine)
+     * roof over the centreline drops to at most {@link #TUNNEL_ROOF_THRESHOLD} within
+     * {@code MOUTH_PROBE_STEP*MOUTH_PROBE_COUNT} blocks UP or DOWNSTREAM along the flow tangent, meaning
+     * the channel actually opens to the sky nearby. Used to localize the cave-mouth arch to genuine
+     * openings so it stops carving open bowls into the cap along buried thin-roof stretches. The
+     * water-surface datum is the query column's (it changes only slightly over the short probe), so this
+     * is a cheap roof estimate, not an exact re-route; probes reuse the tile-cached fine heightmap. Falls
+     * back to {@code true} (fire the arch, i.e. 31/n behaviour) when the tangent is unavailable, so a
+     * legit mouth is never suppressed by a missing flow direction.
+     */
+    private boolean nearCaveMouth(double nearestX, double nearestZ, double tangentX, double tangentZ,
+                                  int waterSurfaceY) {
+        double tl = Math.sqrt(tangentX * tangentX + tangentZ * tangentZ);
+        if (tl < 1e-6) {
+            return true; // no flow direction to probe -> don't suppress a possible mouth
+        }
+        double ux = tangentX / tl, uz = tangentZ / tl;
+        for (int sgn = -1; sgn <= 1; sgn += 2) {       // -1 = upstream, +1 = downstream
+            for (int k = 1; k <= MOUTH_PROBE_COUNT; k++) {
+                double dist = sgn * k * MOUTH_PROBE_STEP;
+                int px = (int) Math.round(nearestX + ux * dist);
+                int pz = (int) Math.round(nearestZ + uz * dist);
+                FineTile t = fetchFineTile(px, pz);
+                if (t == null) {
+                    continue; // tile not ready -> can't judge this probe, try the others
+                }
+                int sy = sampleFineSurfaceY(t, px, pz, LOCAL_SURFACE_RADIUS);
+                if (sy == UNKNOWN_SURFACE_Y) {
+                    continue;
+                }
+                if (sy - waterSurfaceY <= TUNNEL_ROOF_THRESHOLD) {
+                    return true; // the channel opens to the sky within reach -> a real mouth
+                }
+            }
+        }
+        return false; // roof stays thick both ways -> a buried thin-roof stretch, not a mouth
     }
 
     /** The smooth grade (box-average surface Y) plus the local relief (stdev of surface Y) over a window. */

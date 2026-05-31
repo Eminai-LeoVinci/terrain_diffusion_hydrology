@@ -42,10 +42,16 @@ public final class RiverRouting {
         public final double nearestX;
         /** World Z of the nearest point ON the river centreline. */
         public final double nearestZ;
+        /** Unit DOWNSTREAM flow direction at the nearest centreline point ({@code 0,0} if none). Lets the
+         *  caller probe the channel UP/DOWNSTREAM -- e.g. to find a true cave MOUTH (where the roof opens to
+         *  the sky) rather than a thin-roof stretch mid-corridor. */
+        public final double tangentX;
+        public final double tangentZ;
 
         Sample(boolean inChannel, double waterSurfaceMeters, double bedMeters,
                double distanceBlocks, double halfWidthBlocks, double flowStrength,
-               double oceanDistanceBlocks, double nearestX, double nearestZ) {
+               double oceanDistanceBlocks, double nearestX, double nearestZ,
+               double tangentX, double tangentZ) {
             this.inChannel = inChannel;
             this.waterSurfaceMeters = waterSurfaceMeters;
             this.bedMeters = bedMeters;
@@ -55,9 +61,11 @@ public final class RiverRouting {
             this.oceanDistanceBlocks = oceanDistanceBlocks;
             this.nearestX = nearestX;
             this.nearestZ = nearestZ;
+            this.tangentX = tangentX;
+            this.tangentZ = tangentZ;
         }
 
-        static final Sample NONE = new Sample(false, 0, 0, Double.MAX_VALUE, 0, 0, -1, 0, 0);
+        static final Sample NONE = new Sample(false, 0, 0, Double.MAX_VALUE, 0, 0, -1, 0, 0, 0, 0);
     }
 
     // 8-neighbour offsets (E, NE, N, NW, W, SW, S, SE).
@@ -388,7 +396,7 @@ public final class RiverRouting {
                     double dd = distToOcean[d];
                     double oceanDist = (di < 0f || dd < 0f) ? -1.0 : lerp(di, dd, t);
                     best = new Sample(dist <= halfWidth, water, bed, dist, halfWidth, flow, oceanDist,
-                            proj[2], proj[3]);
+                            proj[2], proj[3], proj[4], proj[5]);
                 }
             }
         }
@@ -505,10 +513,11 @@ public final class RiverRouting {
      * curve. It is tessellated into {@link #SPLINE_STEPS} sub-segments and the column projected onto
      * the nearest one.
      *
-     * @return {distance-in-blocks, t} with t in [0,1] the position ALONG edge i-&gt;d, so the caller's
-     *         elevation / ocean-distance lerps stay monotonic downstream (lateral curving never changes
-     *         a column's downstream elevation, only its sideways position) and the river always reaches
-     *         the sea downhill.
+     * @return {distance-in-blocks, t, nearestX, nearestZ, tangentX, tangentZ} with t in [0,1] the position
+     *         ALONG edge i-&gt;d (so the caller's elevation / ocean-distance lerps stay monotonic downstream
+     *         -- lateral curving never changes a column's downstream elevation, only its sideways position
+     *         -- and the river always reaches the sea downhill), {nearestX,nearestZ} the nearest centreline
+     *         point, and {tangentX,tangentZ} the unit DOWNSTREAM flow direction there.
      */
     private double[] projectToSplineEdge(double px, double pz, int i, int d) {
         double[] p1 = new double[2], p2 = new double[2], m1 = new double[2], m2 = new double[2];
@@ -520,6 +529,7 @@ public final class RiverRouting {
         double bestDist = Double.MAX_VALUE;
         double bestT = 0.0;
         double bestX = p1[0], bestZ = p1[1];
+        double bestDirX = p2[0] - p1[0], bestDirZ = p2[1] - p1[1]; // fallback: whole-edge direction
         double prevX = p1[0], prevZ = p1[1];
         for (int k = 1; k <= SPLINE_STEPS; k++) {
             double t = (double) k / SPLINE_STEPS;
@@ -537,11 +547,16 @@ public final class RiverRouting {
                 bestT = lerp(tPrev, t, sub[1]);
                 bestX = prevX + sub[1] * (cx - prevX);
                 bestZ = prevZ + sub[1] * (cz - prevZ);
+                bestDirX = cx - prevX; // DOWNSTREAM tangent = direction of the nearest sub-segment (i -> d)
+                bestDirZ = cz - prevZ;
             }
             prevX = cx;
             prevZ = cz;
         }
-        return new double[] { bestDist, bestT, bestX, bestZ };
+        double dl = Math.sqrt(bestDirX * bestDirX + bestDirZ * bestDirZ);
+        double tnx = dl > 1e-9 ? bestDirX / dl : 0.0;
+        double tnz = dl > 1e-9 ? bestDirZ / dl : 0.0;
+        return new double[] { bestDist, bestT, bestX, bestZ, tnx, tnz };
     }
 
     // --- Introspection helpers (used by the offline self-test) ---
