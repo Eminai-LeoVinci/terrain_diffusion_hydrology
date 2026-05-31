@@ -106,13 +106,34 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     /** Fallback wall height (blocks) used to size the apron when the fine surface isn't sampled yet. */
     private static final int BANK_DEFAULT_WALL = 8;
     /**
-     * Width (blocks) of the thin containing levee laid on the DOWNHILL side of a river crossing a slope --
-     * where the local ground is at or below the water, the bank can't descend below the pool without
-     * spilling it, so instead of a wide flat platform that cliffs off (user: "it just looks like it's
-     * straight lifting the terrain up") we lay only this narrow lip and hand straight back to the natural
-     * terrain. Small = the river hugs the real ground with a minimal bank; larger = a broader levee.
+     * SUPERSEDED by the grassy downhill TALUS (see the downhill branch in {@link #computeColumn}): the old
+     * code laid only this {@code BANK_BERM_BLOCKS}-wide levee on the downhill side and handed straight back
+     * to natural ground, which left the support pass to fill the perch with a vertical STONE embankment (the
+     * cliff the river "rides", user: "taper the land till it meet the ground"). Kept as a reference knob.
      */
     private static final int BANK_BERM_BLOCKS = 3;
+    /**
+     * Downhill grassy TALUS (the perched-bank fix). When a river is perched above the land on its DOWNHILL
+     * side, the dry bank can't drop below the pool, so instead of leaving the perch as a stone embankment we
+     * taper it into a gentle grassy ramp from the containing lip down to the local ground. These size that
+     * ramp; it mirrors the uphill apron but DESCENDS (a graded fill the foundation pass skins + supports):
+     *   - {@code TALUS_BASE_BLOCKS}: base reach (a shallow/flush perch gets ~this, so it stays a tight lip).
+     *   - {@code TALUS_RUN_PER_DROP}: horizontal run per block of perch height (the grade; 2.2 = ~1:2.2, the
+     *       same gentle slope as the uphill apron, so the carved valley reads symmetric).
+     *   - {@code TALUS_MAX_REACH}: cap on the ramp run. The downhill ramp is a FILL embankment (more terrain
+     *       built + more gen cost than an uphill cut), so this is held BELOW the uphill cap on purpose; a
+     *       perch deeper than ~{@code (cap-base)/run} tapers grassy-but-steeper rather than building an
+     *       ever-wider plateau. Raise for gentler tall perches (watch fill volume + perf), lower to tuck it.
+     */
+    private static final double TALUS_BASE_BLOCKS = 8.0;
+    private static final double TALUS_RUN_PER_DROP = 2.2;
+    private static final double TALUS_MAX_REACH = 96.0;
+    /**
+     * A downhill-talus column is returned DRY by reporting its water surface this many blocks below the ramp
+     * top, so the fluid picker's water band ({@code [bedY-2, waterSurfaceY]}) is empty and no water spills
+     * down the slope. Must exceed {@code RIVER_SEAFLOOR_SEEP_DEPTH} (2) in the picker; 3 is the minimum.
+     */
+    private static final int TALUS_DRY_GAP_BLOCKS = 3;
     /** Water surface sits this many blocks below the coarse terrain elevation. Primary anti-flood knob. */
     private static final int WATER_INSET_BLOCKS = 1;
     /**
@@ -585,7 +606,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             int depthBlocks = (int) Math.round(effDepth * (1.0 - frac * frac));
             bedY = waterSurfaceY - Math.max(0, depthBlocks);
         } else {
-            // NATURAL BANK THAT FOLLOWS THE LOCAL GROUND (asymmetric: wide gentle cut uphill, thin levee
+            // NATURAL BANK THAT FOLLOWS THE LOCAL GROUND (asymmetric: wide gentle cut uphill, grassy ramp
             // downhill). The old apron always rose from the waterline to a fixed wall height, so where a
             // river crossed a slope its DOWNHILL side held a flat platform out to the apron edge and then
             // dropped off a hidden stone cliff -- the "river riding a raised stripe / jagged cliff" the user
@@ -596,9 +617,9 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             //     so the bank is a gentle rounded slope, never a wall; reach scales with height so tall
             //     cuts feather widest, and erosion roughens tall faces (user: "some erosion to the cliff").
             //   * DOWNHILL/FLUSH (local ground AT or BELOW the water): the bank can't descend below the pool
-            //     without spilling it, so lay only a thin containing levee at the waterline and hand straight
-            //     back to the natural terrain -- the river sits IN the land with a small bank instead of on a
-            //     built-up platform.
+            //     without spilling it, so taper the perch into a gentle grassy RAMP from the lip down to the
+            //     local ground (a graded fill the foundation skins + supports), instead of leaving the support
+            //     pass to fill the perch with a vertical stone embankment (the cliff the river used to "ride").
             // (Walls taller than TUNNEL_ROOF_THRESHOLD never reach here -- those bore a cave instead.)
             int localSurfaceY = (fineTile != null)
                     ? sampleFineSurfaceY(fineTile, blockX, blockZ, LOCAL_SURFACE_RADIUS)
@@ -621,11 +642,40 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                         + erodeAmp * erosionNoise(blockX, blockZ) * u); // eased ramp meets the ground flush, rougher higher up
                 bedY = waterSurfaceY + Math.max(RIVER_INCISION_BLOCKS, rise); // low containing lip at the edge
             } else {
-                // Downhill / flush: thin levee only, then natural ground takes over (no raised platform).
-                if (over > BANK_BERM_BLOCKS) {
-                    return null; // beyond the levee: undisturbed natural downhill terrain
+                // DOWNHILL: the river is PERCHED above the land on this side (coarse routing ran it across a
+                // slope). The dry bank can't drop below the pool without spilling it, so the old code laid a
+                // 3-block levee and handed straight back to natural ground -- but the foundation support pass
+                // then fills the gap between the perched channel and the lower ground with a vertical STONE
+                // embankment, which reads as the cliff the river "rides" (user: "i need these to blend into
+                // the terrain by showing no stone. taper the land till it meet the ground" -- the wall is the
+                // perched DOWNHILL face, NOT the uphill cut). Instead taper that drop into a gentle grassy
+                // ramp: a smoothstep descent from the containing lip down to the local ground, mirroring the
+                // uphill apron. The ramp surface stays ABOVE the real ground (a graded fill), so the carve
+                // leaves it (can only remove) and the foundation pass skins it the biome surface + supports
+                // it solid -- a grassy hillside, not a stone wall. Returned as a DRY column (the reported
+                // water surface is dropped TALUS_DRY_GAP_BLOCKS below the ramp top, so the fluid picker's
+                // [bedY-2, waterSurfaceY] water band is empty) so no water spills down the slope; the real
+                // channel water is held by the wet columns within the half-width. smoothstep hits 1 at
+                // over==reach, so the ramp meets the natural ground flush there -- no residual step.
+                int lipY = waterSurfaceY + RIVER_INCISION_BLOCKS;        // containing lip at the channel edge
+                int dropHeight = lipY - targetTopY;                      // perch: lip height above local ground
+                double talusReach = Math.min(TALUS_MAX_REACH,
+                        TALUS_BASE_BLOCKS + TALUS_RUN_PER_DROP * dropHeight)
+                        + BANK_EDGE_VARIATION * bankEdgeNoise(blockX, blockZ); // undulate the toe like the apron
+                if (over > talusReach) {
+                    return null; // past the grassy talus: undisturbed natural downhill terrain
                 }
-                bedY = waterSurfaceY + RIVER_INCISION_BLOCKS; // thin lip holding the pool at the channel edge
+                double u = talusReach > 1e-6 ? over / talusReach : 1.0;  // 0 at the lip, 1 where it meets ground
+                double erodeAmp = EROSION_DEPTH * Math.min(1.0, dropHeight / EROSION_FULL_HEIGHT);
+                int descent = (int) Math.round(smoothstep01(u) * dropHeight
+                        + erodeAmp * erosionNoise(blockX, blockZ) * u); // clean lip (contains water), rougher downslope
+                int talusSurfaceY = lipY - descent;                      // grassy ramp surface (>= local ground)
+                if (talusSurfaceY <= targetTopY) {
+                    return null; // reached/below the natural ground: hand back to undisturbed terrain
+                }
+                // DRY column: pin the reported water surface just under the ramp top so the picker places no
+                // water on the slope. ceilY stays OPEN_SKY (2-arg) -> the foundation skins it BAND_LAND_BANK.
+                return new RiverColumn(talusSurfaceY - TALUS_DRY_GAP_BLOCKS, talusSurfaceY);
             }
         }
         // The water SURFACE is floored at sea level (above), but the BED is deliberately NOT clamped
