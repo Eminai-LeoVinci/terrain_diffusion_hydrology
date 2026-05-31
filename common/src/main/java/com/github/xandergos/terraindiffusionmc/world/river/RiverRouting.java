@@ -108,6 +108,28 @@ public final class RiverRouting {
     /** Sub-segments one node-to-node edge's smooth centreline is tessellated into for point projection. */
     private static final int SPLINE_STEPS = 24;
 
+    // --- Valley-seeking (route the centreline AROUND tall terrain, not through it) ---
+    /**
+     * Per-NODE lateral pull (along the flow normal) toward the nearby fine valley floor, applied before the
+     * meander+spline so the WHOLE channel shifts as one smooth curve (the reverted 32/n proved a per-COLUMN
+     * snap shears the centreline apart). Pulling nodes into valleys lowers the centreline roof, so the
+     * cave-bore gate fires far less and rivers stop boring vertical-walled tunnels through hills that had a
+     * valley right beside them. Gated by relief so flats are untouched. Capped below half a cell so a node
+     * can never hop into the next valley (keeps seams stable). Knobs: raise the pull with
+     * MAX_NODE_SHIFT_BLOCKS / SHIFT_SEARCH_K up or RELIEF_GATE_BLOCKS down; tame kinks with SHIFT_DAMP /
+     * MAX_NODE_SHIFT_BLOCKS down or MEANDER_VALLEY_SUPPRESS up.
+     */
+    private static final double MAX_NODE_SHIFT_BLOCKS = 180.0;   // < cellSize/2 (~256 @ scale 2): never hop a valley
+    private static final int    SHIFT_SEARCH_K = 6;              // lateral probes per side
+    private static final double SHIFT_STEP_BLOCKS = 28.0;        // K*step = 168 <= MAX_NODE_SHIFT_BLOCKS
+    private static final double SHIFT_PROBE_SPAN_BLOCKS = 110.0; // cheap relief-gate probe offset
+    private static final double RELIEF_GATE_BLOCKS = 8.0;        // min side-drop below the node floor to bother searching
+    private static final double RELIEF_FULL_BLOCKS = 40.0;       // side-drop at which the pull reaches full strength
+    private static final double MEANDER_VALLEY_SUPPRESS = 0.7;   // how much meander fades where the valley pull dominates
+    private static final double SHIFT_DAMP = 0.85;               // <1: pull toward the valley, not all the way (coherence)
+    /** {@link #nodeShiftCenti} "not yet computed" sentinel. */
+    private static final int SHIFT_NOT_COMPUTED = Integer.MIN_VALUE;
+
     // --- Fine-floor profile (monotone, terrain-following water surface) ---
     /**
      * Provider-injected probe of the real (smoothed fine) ground block Y at a world position. Lets the
@@ -169,6 +191,9 @@ public final class RiverRouting {
     private final int[] rawFloorY;
     /** Lazy per-node MONOTONE fine floor (block Y) -- the windowed-descending fold of {@link #rawFloorY}. */
     private final int[] monoFloorY;
+    /** Lazy per-node lateral valley shift in 1/100 block (along the left flow normal), {@link #SHIFT_NOT_COMPUTED}
+     *  until computed. Benign data race: a recompute yields the identical deterministic value. */
+    private final int[] nodeShiftCenti;
 
     /**
      * @param elevation     row-major elevation grid in metres ({@code rows*cols} entries)
@@ -207,8 +232,10 @@ public final class RiverRouting {
         this.distToOcean = new float[rows * cols];
         this.rawFloorY = new int[rows * cols];
         this.monoFloorY = new int[rows * cols];
+        this.nodeShiftCenti = new int[rows * cols];
         java.util.Arrays.fill(this.rawFloorY, FLOOR_NOT_COMPUTED);
         java.util.Arrays.fill(this.monoFloorY, FLOOR_NOT_COMPUTED);
+        java.util.Arrays.fill(this.nodeShiftCenti, SHIFT_NOT_COMPUTED);
         fillDepressions();
         computeFlowDirections();
         computeAccumulation();
@@ -421,8 +448,14 @@ public final class RiverRouting {
             return cached;
         }
         FineFloorSampler s = fineFloorSampler;
-        int v = (s == null) ? UNKNOWN_FLOOR_Y
-                : s.sampleFloorY(nodeWorldX(n / cols, n % cols), nodeWorldZ(n / cols, n % cols));
+        int v;
+        if (s == null) {
+            v = UNKNOWN_FLOOR_Y;
+        } else {
+            double[] p = new double[2];
+            dispNode(n, p); // sample at the REAL (valley-shifted + meandered) centreline point so the water
+            v = s.sampleFloorY(p[0], p[1]); // seats on the valley the channel now follows, not the base node
+        }
         rawFloorY[n] = v; // atomic int write; benign race (identical deterministic value, fetch is deduped)
         return v;
     }
@@ -459,6 +492,90 @@ public final class RiverRouting {
         }
         monoFloorY[n] = best; // atomic int write; benign race
         return best;
+    }
+
+    /**
+     * Lazy, cached LATERAL valley shift (blocks, signed along the left-hand flow normal) that pulls node
+     * {@code n} off a ridge toward the nearest fine valley floor, so the splined centreline routes AROUND
+     * tall terrain instead of boring through it. Returns 0 (no shift) on flats / when no sampler is set, so
+     * plains rivers wind via the meander exactly as before.
+     */
+    private double nodeShift(int n) {
+        int cached = nodeShiftCenti[n];
+        if (cached != SHIFT_NOT_COMPUTED) {
+            return cached / 100.0;
+        }
+        int v = computeNodeShiftCenti(n);
+        nodeShiftCenti[n] = v; // atomic int write; benign race -> identical deterministic value
+        return v / 100.0;
+    }
+
+    /**
+     * Compute node {@code n}'s lateral valley shift in 1/100 block. A pure function of (world cell, fine
+     * terrain, seed) -> deterministic and seam-consistent (the same world node yields the same shift in any
+     * region). MUST NOT call {@link #dispNode} (which calls back here via {@link #tangentAt} -> recursion);
+     * the flow normal is taken from BASE node positions directly, keeping the dependency graph a DAG. A
+     * cheap 2-probe relief gate returns 0 on flats before the full search runs.
+     */
+    private int computeNodeShiftCenti(int n) {
+        FineFloorSampler s = fineFloorSampler;
+        if (s == null) {
+            return 0; // no fine data -> pure coarse path (today's behaviour)
+        }
+        int r = n / cols, c = n % cols;
+        double bx = nodeWorldX(r, c);
+        double bz = nodeWorldZ(r, c);
+        // Left-hand flow normal from BASE up/down positions -- same convention as dispNode, computed here
+        // WITHOUT dispNode to avoid recursion.
+        int d = down[n];
+        int u = up[n];
+        double dnx, dnz, upx, upz;
+        if (d >= 0) { dnx = nodeWorldX(d / cols, d % cols); dnz = nodeWorldZ(d / cols, d % cols); }
+        else { dnx = bx; dnz = bz; }
+        if (u >= 0) { upx = nodeWorldX(u / cols, u % cols); upz = nodeWorldZ(u / cols, u % cols); }
+        else { upx = 2.0 * bx - dnx; upz = 2.0 * bz - dnz; }
+        double tx = dnx - upx, tz = dnz - upz;
+        double tl = Math.sqrt(tx * tx + tz * tz);
+        if (tl <= 1e-9) {
+            return 0; // isolated node: no flow direction -> no normal to shift along
+        }
+        double nx = -tz / tl, nz = tx / tl; // left-hand normal (matches dispNode)
+
+        int f0 = s.sampleFloorY(bx, bz);
+        if (f0 == UNKNOWN_FLOOR_Y) {
+            return 0; // no fine ground here -> keep the coarse path
+        }
+        // Relief gate: only run the full search where a side is meaningfully lower than the node's own floor.
+        int fL = s.sampleFloorY(bx + nx * SHIFT_PROBE_SPAN_BLOCKS, bz + nz * SHIFT_PROBE_SPAN_BLOCKS);
+        int fR = s.sampleFloorY(bx - nx * SHIFT_PROBE_SPAN_BLOCKS, bz - nz * SHIFT_PROBE_SPAN_BLOCKS);
+        int sideMin = f0;
+        if (fL != UNKNOWN_FLOOR_Y && fL < sideMin) sideMin = fL;
+        if (fR != UNKNOWN_FLOOR_Y && fR < sideMin) sideMin = fR;
+        if (f0 - sideMin < RELIEF_GATE_BLOCKS) {
+            return 0; // flat / already in the valley -> no shift (meander handles winding)
+        }
+        // Valley search: the lateral offset (along the normal) whose fine floor is lowest; prefer smaller moves.
+        int bestK = 0;
+        int bestFloor = f0;
+        for (int k = -SHIFT_SEARCH_K; k <= SHIFT_SEARCH_K; k++) {
+            if (k == 0) continue;
+            double off = k * SHIFT_STEP_BLOCKS;
+            int fk = s.sampleFloorY(bx + nx * off, bz + nz * off);
+            if (fk == UNKNOWN_FLOOR_Y) continue;
+            if (fk < bestFloor || (fk == bestFloor && Math.abs(k) < Math.abs(bestK))) {
+                bestFloor = fk;
+                bestK = k;
+            }
+        }
+        if (bestK == 0) {
+            return 0; // the node already sits at the local valley floor
+        }
+        double shift = bestK * SHIFT_STEP_BLOCKS;
+        if (shift > MAX_NODE_SHIFT_BLOCKS) shift = MAX_NODE_SHIFT_BLOCKS;
+        if (shift < -MAX_NODE_SHIFT_BLOCKS) shift = -MAX_NODE_SHIFT_BLOCKS;
+        double relief01 = smoothstep(0.0, RELIEF_FULL_BLOCKS, f0 - bestFloor);
+        shift *= relief01 * SHIFT_DAMP; // damp for coherence: lean toward the valley, don't snap onto it
+        return (int) Math.round(shift * 100.0);
     }
 
     /**
@@ -581,7 +698,13 @@ public final class RiverRouting {
             double nx = -tz / tl, nz = tx / tl; // left-hand normal to the flow direction
             double d2s = (distToOcean[n] < 0f) ? MEANDER_FULL_DIST_BLOCKS : distToOcean[n];
             double amp = MEANDER_MAX_BLOCKS * smoothstep(0.0, MEANDER_FULL_DIST_BLOCKS, d2s);
-            double off = amp * meanderNoise(bx, bz);
+            // Valley-seek: pull the node toward the nearby valley floor, and fade the meander where that
+            // pull dominates so winding doesn't shove the channel back into the hillside. Both act along the
+            // SAME normal -> one lateral DOF per node, so the spline can't gain a second axis to kink on.
+            double valley = nodeShift(n);
+            double meanderFrac = 1.0 - MEANDER_VALLEY_SUPPRESS
+                    * Math.min(1.0, Math.abs(valley) / MAX_NODE_SHIFT_BLOCKS);
+            double off = valley + amp * meanderFrac * meanderNoise(bx, bz);
             out[0] = bx + nx * off;
             out[1] = bz + nz * off;
         } else {
@@ -677,4 +800,7 @@ public final class RiverRouting {
     public boolean riverAt(int r, int c) { return isRiverCell(idx(r, c)); }
     public int rawFloorYAt(int r, int c) { return rawFloorY(idx(r, c)); }
     public int monoFloorYAt(int r, int c) { return monoFloorY(idx(r, c)); }
+    public double nodeShiftAt(int r, int c) { return nodeShift(idx(r, c)); }
+    public double[] baseNodeAt(int r, int c) { return new double[] { nodeWorldX(r, c), nodeWorldZ(r, c) }; }
+    public double[] dispNodeAt(int r, int c) { double[] o = new double[2]; dispNode(idx(r, c), o); return o; }
 }
