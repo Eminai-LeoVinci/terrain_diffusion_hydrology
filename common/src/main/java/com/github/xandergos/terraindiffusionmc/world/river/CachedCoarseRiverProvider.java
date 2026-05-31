@@ -80,8 +80,18 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final double BANK_TAPER_BLOCKS = 34.0;
     /** Superseded by the height-scaled feather below; kept as a reference knob (no longer read). */
     private static final double BANK_TAPER_SLOPE = 0.35;
-    /** Max feathered-bank reach beyond the water half-width, in blocks (tall cuts get the widest apron). */
-    private static final double BANK_TAPER_MAX_BLOCKS = 96.0;
+    /**
+     * Max feathered-bank reach beyond the water half-width, in blocks. Sized so even a TALL cut tapers all
+     * the way down to the ground at the gentle {@link #FEATHER_PER_WALL_BLOCK} grade -- a grassy slope, not a
+     * vertical stone wall (user: "i need these to blend into the terrain by showing no stone. taper the land
+     * till it meet the ground"). At 96 the cap bit for any wall over ~28 blocks, crushing high-relief banks
+     * into a steep stone face; at this reach the gentle grade holds for walls up to ~64 blocks and stays
+     * grass-friendly well beyond. The bank cull ({@code bankOuter}, L361) is DERIVED from this, so raising it
+     * widens both the apron AND the columns considered. Raise further if the tallest walls still show stone
+     * (watch gen perf -- a wider apron probes more fine tiles per column); lower if rivers carve too broad a
+     * valley. {@link #DOME_MAX_REACH} tracks this so a cave-mouth flank feathers over the same span.
+     */
+    private static final double BANK_TAPER_MAX_BLOCKS = 176.0;
     /** Extra UPHILL-CUT apron reach per block of wall height -- taller cuts feather much WIDER so they round over into a gentle slope, never a wall. */
     private static final double FEATHER_PER_WALL_BLOCK = 2.2;
     /** Superseded by the smoothstep apron profile (rounds over at the hilltop); kept as a reference knob. */
@@ -207,9 +217,10 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * Cap on the dome's LATERAL reach, in blocks. Matches the open-cut apron cap ({@code BANK_TAPER_MAX_BLOCKS})
      * so a cave-mouth arch feathers down to the ground over the same gentle span as an ordinary feathered bank
      * -- the dome flank is no longer crushed into a side cliff (user: "i dont want those cliff on the side").
-     * Raise for an even gentler flank on the tallest mouths (wider open bowl); lower to tuck the opening tighter.
+     * Tracks {@link #BANK_TAPER_MAX_BLOCKS} literally so it can never drift from the apron; replace the
+     * reference with a distinct literal here if a mouth flank ever needs a different span than an open bank.
      */
-    private static final double DOME_MAX_REACH = 96.0;
+    private static final double DOME_MAX_REACH = BANK_TAPER_MAX_BLOCKS;
     /**
      * Cap on the dome's LONGITUDINAL reach, in blocks -- how far the mouth crater feathers UP/DOWNSTREAM
      * along the channel, back into the hill. This is the entrance/exit-FACE taper: the rock at the mouth
