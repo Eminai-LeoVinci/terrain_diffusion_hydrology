@@ -254,16 +254,31 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     /** Cap on the relief-scaled valley incision, in blocks, so a cliff-edged datum window can't dig a chasm. */
     private static final double VALLEY_MAX_DROP = 10.0;
 
-    // --- River caves (bore through a mountain instead of open-cutting a canyon) ---
+    // --- River caves (high-mountain springs that dive on a gentle gradient; see CaveRiverRouting) ---
     /**
-     * PARKED: cave rivers are now their own future project with their own starting rules (user). With this
-     * {@code false}, the entire bore/dome path below is gated off (it becomes compile-time-unreachable dead
-     * code, PRESERVED verbatim for that future round): a river that still meets high terrain falls through to
-     * the feathered open-cut apron -- a LAST-RESORT open carve, never a roofed tunnel. {@code ceilY} then
-     * stays {@link RiverProvider.RiverColumn#OPEN_SKY}, so the carve density function's roof gate and the
-     * foundation pass's cave branch are never taken. Flip to {@code true} to resurrect cave rivers.
+     * Master switch for CAVE rivers. When {@code true}, each region also builds a {@link CaveRiverRouting}
+     * (sparse, world-anchored high-mountain springs -- {@link #CAVE_SOURCE_MIN_BLOCK_Y}) and
+     * {@link #computeColumn} probes it FIRST ({@link RiverRouting#sampleCaveColumn}); a column inside a cave
+     * channel uses the cave's GRADIENT water surface and rides the bore/dome carve below (roofed where it runs
+     * under high terrain, daylighting where the land drops below it). Surface rivers are UNAFFECTED: the bore
+     * branch is gated on the per-column {@code isCave} flag (not this switch), so a surface river that meets
+     * high terrain still open-cuts exactly as before. Set {@code false} to disable cave rivers entirely
+     * (surface-only behaviour, byte-identical to before this feature).
      */
-    private static final boolean CAVE_RIVERS_ENABLED = false;
+    private static final boolean CAVE_RIVERS_ENABLED = true;
+    /** Cave-river SOURCE gate: a spring only forms on coarse terrain at/above this block-Y (deep enough in a
+     *  hill/mountain for a roof). Primary frequency/feel knob -- raise for rarer, higher mountain-only caves. */
+    private static final int CAVE_SOURCE_MIN_BLOCK_Y = 150;
+    /** Blocks the source cavity-lake surface sits below the mountain surface (> {@link #TUNNEL_ROOF_THRESHOLD}
+     *  so the spring starts ROOFED/bored, not open). */
+    private static final int CAVE_SOURCE_ROOF_BLOCKS = 28;
+    /** Gentle water-surface descent of a cave river, in blocks of drop per block of flow. Lower = it stays
+     *  buried longer under high terrain; higher = it dives steeper (daylights / ends sooner). */
+    private static final double CAVE_GRADIENT_BLOCKS_PER_BLOCK = 0.03;
+    /** A cave river may not end until the land has dropped at least this many blocks below its source. */
+    private static final int CAVE_MIN_DROP_BLOCKS = 30;
+    /** Local terrain slope (blocks/block) at/under which the land reads as a flat basin -- the end lake. */
+    private static final double CAVE_FLAT_SLOPE_BLOCKS_PER_BLOCK = 0.06;
     /**
      * Blocks of (smoothed fine) rock that must loom above the river's water surface before the river
      * bores a CAVE through it rather than the carve open-cutting a canyon up to the surface. A large
@@ -415,6 +430,13 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private final double blocksPerMeter;
     /** Coarse-elevation (metres) ceiling for river sources, derived from {@link #SOURCE_MAX_BLOCK_Y}. */
     private final double maxSourceElevationMeters;
+    /** Cave-river params in pipeline metres (derived from the block-Y knobs above via the model resolution),
+     *  passed to {@link RiverRouting#setupCaveRivers}. */
+    private final double caveSourceMinElevationMeters;
+    private final double caveSourceRoofMeters;
+    private final double caveGradientMetersPerBlock;
+    private final double caveMinDropMeters;
+    private final double caveFlatSlopeMetersPerBlock;
     /** Continental drainage tier feeding every region's {@link RiverRouting} a global ocean-distance +
      *  catchment; null when {@link #GLOBAL_ROUTING_ENABLED} is false. */
     private final GlobalDrainageProvider globalDrainage;
@@ -457,6 +479,12 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         this.blocksPerMeter = 1.0 / resolution;
         int seaLevelY = HeightConverter.convertToMinecraftHeight((short) 0, this.scale);
         this.maxSourceElevationMeters = (SOURCE_MAX_BLOCK_Y - seaLevelY) * resolution;
+        // Cave-river knobs (block-Y / blocks / slope) -> pipeline metres, same resolution mapping as above.
+        this.caveSourceMinElevationMeters = (CAVE_SOURCE_MIN_BLOCK_Y - seaLevelY) * resolution;
+        this.caveSourceRoofMeters = CAVE_SOURCE_ROOF_BLOCKS * resolution;
+        this.caveGradientMetersPerBlock = CAVE_GRADIENT_BLOCKS_PER_BLOCK * resolution;
+        this.caveMinDropMeters = CAVE_MIN_DROP_BLOCKS * resolution;
+        this.caveFlatSlopeMetersPerBlock = CAVE_FLAT_SLOPE_BLOCKS_PER_BLOCK * resolution;
         this.globalDrainage = GLOBAL_ROUTING_ENABLED ? new GlobalDrainageProvider(seed, this.scale) : null;
     }
 
@@ -491,7 +519,25 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             return null;
         }
 
-        RiverRouting.Sample s = routing.sampleColumn(blockX, blockZ);
+        // CAVE rivers first: a sparse high-mountain spring network with a GRADIENT water surface. If this
+        // column lies within a cave channel's footprint, use that sample (isCave) -- the surface-only steps
+        // below (ocean ramp, valley-floor seat, gulf stop, sea-level floor) are skipped and the bore branch
+        // is enabled for it. Otherwise fall through to the surface network exactly as before.
+        RiverRouting.Sample s;
+        boolean isCave = false;
+        if (CAVE_RIVERS_ENABLED) {
+            RiverRouting.Sample caveS = routing.sampleCaveColumn(blockX, blockZ);
+            double caveOuter = caveS.halfWidthBlocks * (1.0 + MOUTH_FLARE_WIDEN)
+                    + BANK_TAPER_MAX_BLOCKS + BANK_EDGE_VARIATION;
+            if (caveS.distanceBlocks <= caveOuter) {
+                s = caveS;
+                isCave = true;
+            } else {
+                s = routing.sampleColumn(blockX, blockZ);
+            }
+        } else {
+            s = routing.sampleColumn(blockX, blockZ);
+        }
         double halfWidth = s.halfWidthBlocks;
         if (halfWidth <= 1e-6) {
             return null;
@@ -551,17 +597,25 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 ? sampleFineStats(fineTile, blockX, blockZ, FINE_SMOOTH_RADIUS)
                 : null;
         int fineSurfaceY = (fineStats != null) ? fineStats.gradeY : UNKNOWN_SURFACE_Y;
-        if (s.fineFloorY != RiverRouting.UNKNOWN_FLOOR_Y) {
+        if (!isCave && s.fineFloorY != RiverRouting.UNKNOWN_FLOOR_Y) {
             int seatedY = s.fineFloorY - RIVER_INCISION_BLOCKS;
             if (seatedY < waterSurfaceY) {
                 waterSurfaceY = seatedY;
             }
-        } else if (fineSurfaceY != UNKNOWN_SURFACE_Y) {
+        } else if (!isCave && fineSurfaceY != UNKNOWN_SURFACE_Y) {
             // FALLBACK (routing had no fine tile for this edge yet): the old per-column relief-incised seat.
             int valleyDrop = (int) Math.round(Math.min(VALLEY_MAX_DROP, VALLEY_BIAS * fineStats.relief));
             int seatedY = fineSurfaceY - RIVER_INCISION_BLOCKS - valleyDrop;
             if (seatedY < waterSurfaceY) {
                 waterSurfaceY = seatedY;
+            }
+        } else if (isCave && fineSurfaceY != UNKNOWN_SURFACE_Y) {
+            // CAVE: clamp the gradient water DOWN to just under the fine surface so it never floats where the
+            // dive has daylighted; where it runs UNDER high terrain the gradient is lower and rules (roofed,
+            // via the bore branch below). Only ever LOWERS the surface, so it stays monotone-descending.
+            int ceilSeat = fineSurfaceY - RIVER_INCISION_BLOCKS;
+            if (ceilSeat < waterSurfaceY) {
+                waterSurfaceY = ceilSeat;
             }
         }
 
@@ -571,7 +625,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // channel and let the natural lake/ocean water take over rather than striding across it. The
         // GULF_STOP_MARGIN keeps a flat coast right at sea level (which reaches the sea further on, via
         // the ocean-biome gate above) from tripping this, so it doesn't re-strand rivers on the shore.
-        if (fineSurfaceY != UNKNOWN_SURFACE_Y && fineSurfaceY <= seaLevelY - GULF_STOP_MARGIN) {
+        if (!isCave && fineSurfaceY != UNKNOWN_SURFACE_Y && fineSurfaceY <= seaLevelY - GULF_STOP_MARGIN) {
             return null;
         }
 
@@ -579,7 +633,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // mouth meets the ocean flush instead of perching, while the bed clamp below guarantees the
         // channel never incises beneath the sea. The actual hand-off to the ocean happens at the
         // fine-terrain gate above; here we just keep the surface well-behaved as it ramps to the coast.
-        if (waterSurfaceY < seaLevelY) {
+        if (!isCave && waterSurfaceY < seaLevelY) {
             waterSurfaceY = seaLevelY;
         }
 
@@ -594,7 +648,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // pre-existing cavern carved that rock away, the post-gen foundation pass rebuilds the U wall
         // solid. Columns outside the bore return null -> solid mountain rock.
         int roofHeight = (fineSurfaceY != UNKNOWN_SURFACE_Y) ? (fineSurfaceY - waterSurfaceY) : 0;
-        if (CAVE_RIVERS_ENABLED && roofHeight > TUNNEL_ROOF_THRESHOLD) {
+        if (isCave && roofHeight > TUNNEL_ROOF_THRESHOLD) {
             // Decide tunnel-vs-open by the roof over the river's CENTRELINE, not this column. A tall bank
             // BESIDE an open river has a high per-column roof but a low centreline roof; keying off the
             // column misread such banks as "mountain" and left them as vertical plugs / steep dome walls
@@ -1269,6 +1323,11 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // + deterministic; null when GLOBAL_ROUTING_ENABLED is false (then behaviour is exactly per-region).
         if (globalDrainage != null) {
             routing.setGlobalDrainageSampler(globalDrainage);
+        }
+        // CAVE rivers: build the high-mountain spring network over this region's filled elevation + down[].
+        if (CAVE_RIVERS_ENABLED) {
+            routing.setupCaveRivers(caveSourceMinElevationMeters, caveSourceRoofMeters,
+                    caveGradientMetersPerBlock, caveMinDropMeters, caveFlatSlopeMetersPerBlock);
         }
         return routing;
     }

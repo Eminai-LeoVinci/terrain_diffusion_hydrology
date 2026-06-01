@@ -257,6 +257,10 @@ public final class RiverRouting {
      *  feeds ONLY {@link #mergedOceanDist} (the mouth ramp); river DETECTION/width always use the per-region
      *  {@code accum[]}. Null => the per-region distToOcean is used unchanged (exactly today's behaviour). */
     private volatile GlobalDrainageSampler globalDrainage;
+    /** CAVE rivers planner (null until {@link #setupCaveRivers} is called by the provider). High-mountain
+     *  springs that dive on a gentle gradient under the terrain; see {@link CaveRiverRouting} and
+     *  {@link #sampleCaveColumn}. Null => no cave rivers (exactly the surface-only behaviour). */
+    private volatile CaveRiverRouting caveRivers;
     /** Lazy per-node raw fine floor (block Y), {@link #FLOOR_NOT_COMPUTED} until probed. Benign data race:
      *  a recompute yields the identical deterministic value and the heightmap fetch is itself cached/deduped. */
     private final int[] rawFloorY;
@@ -749,6 +753,19 @@ public final class RiverRouting {
         this.globalDrainage = sampler;
     }
 
+    /**
+     * Build the CAVE-river network (provider-side). Call once after construction: the elevation grid is
+     * depression-filled and {@code down[]} is computed in the constructor, so the planner sees the final
+     * routing. Params are in pipeline metres (the provider converts its block-Y knobs via the resolution).
+     */
+    public void setupCaveRivers(double minSourceElevationMeters, double sourceRoofMeters,
+                                double gradientMetersPerBlock, double minDropMeters,
+                                double flatSlopeMetersPerBlock) {
+        this.caveRivers = new CaveRiverRouting(elevation, down, rows, cols, cellSize, originX, originZ, seed,
+                minSourceElevationMeters, sourceRoofMeters, gradientMetersPerBlock, minDropMeters,
+                flatSlopeMetersPerBlock);
+    }
+
     /** Lazy, cached raw fine floor (block Y) at node n's base world position; UNKNOWN if no sampler/data. */
     private int rawFloorY(int n) {
         int cached = rawFloorY[n];
@@ -971,6 +988,55 @@ public final class RiverRouting {
                             : (int) Math.round(lerp(fi, fd, t));
                     best = new Sample(dist <= halfWidth, water, bed, dist, halfWidth, flow, oceanDist,
                             proj[2], proj[3], proj[4], proj[5], floorY);
+                }
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Per-column query for the CAVE-river network (mirrors {@link #sampleColumn} but over
+     * {@link CaveRiverRouting} paths). The water surface is the cave's GRADIENT profile (not the coarse
+     * terrain); {@code oceanDistanceBlocks} is forced negative (a cave river is inland -- no mouth ramp or
+     * flare) and {@code fineFloorY} is UNKNOWN (the provider must NOT seat cave water on the valley floor --
+     * the gradient is authoritative, clamped only DOWN to the surface so it never floats). Returns
+     * {@link Sample#NONE} when no cave edge is near (or cave rivers are not set up).
+     */
+    public Sample sampleCaveColumn(double worldX, double worldZ) {
+        CaveRiverRouting caves = caveRivers;
+        if (caves == null) {
+            return Sample.NONE;
+        }
+        int cc = (int) Math.floor((worldX - originX) / (double) cellSize);
+        int cr = (int) Math.floor((worldZ - originZ) / (double) cellSize);
+        Sample best = Sample.NONE;
+        for (int r = cr - 2; r <= cr + 2; r++) {
+            for (int c = cc - 2; c <= cc + 2; c++) {
+                if (!inBounds(r, c)) {
+                    continue;
+                }
+                int i = idx(r, c);
+                // A drawable cave edge i->down[i]: i is a path cell that is NOT the end (the end is the lake,
+                // shaped in a later round), and its downstream is also a path cell (so both water values exist).
+                if (!caves.isPathCell(i) || caves.isEnd(i)) {
+                    continue;
+                }
+                int d = down[i];
+                if (d < 0 || !caves.isPathCell(d)) {
+                    continue;
+                }
+                double[] proj = projectToSplineEdge(worldX, worldZ, i, d);
+                double dist = proj[0];
+                double t = proj[1];
+                double flow = riverThreshold; // nominal cave-river width (spring-fed; accum is ~0 at a high source)
+                double halfWidth = halfWidthFor(flow);
+                if (dist < best.distanceBlocks) {
+                    double water = lerp(caves.waterMeters(i), caves.waterMeters(d), t); // GRADIENT water surface
+                    double bed = water - channelDepth;
+                    best = new Sample(dist <= halfWidth, water, bed, dist, halfWidth, flow,
+                            -1.0,                      // inland: no ocean ramp / mouth flare
+                            proj[2], proj[3], proj[4], proj[5],
+                            UNKNOWN_FLOOR_Y);          // do NOT seat cave water on the valley floor
                 }
             }
         }
