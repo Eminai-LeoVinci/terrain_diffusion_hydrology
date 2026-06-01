@@ -208,10 +208,12 @@ public final class RiverRouting {
     private final int[] up;            // primary upstream cell index (max-accum inflow), or -1
     private final float[] accum;       // drainage accumulation (cells)
     private final float[] distToOcean; // flow-distance to the sea in blocks, or OCEAN_DIST_UNKNOWN
+    private final boolean[] riverPruned; // true = raw river cell dropped by the minimum-length network prune
 
     // Tuning.
     private final double seaLevelMeters;
     private final double riverThreshold;   // accumulation needed to count as a river
+    private final int minRiverLengthCells; // drop river networks shorter than this many cells (0/1 = off)
     private final double baseHalfWidth;    // blocks, smallest streams
     private final double widthPerSqrtFlow; // blocks added per sqrt(accumulation)
     private final double channelDepth;     // metres carved below the water surface
@@ -251,12 +253,31 @@ public final class RiverRouting {
      * @param riverThreshold drainage accumulation needed before an edge is a river
      * @param maxSourceElevationMeters rivers only exist at/below this coarse elevation (medium-altitude start band)
      * @param blocksPerMeter blocks per coarse metre (1/resolution); scales the routing cost into block units
+     * @param minRiverLengthCells drop river networks whose longest source-&gt;mouth chain is shorter than this
+     *        many cells (0 or 1 = no pruning); culls single-cell coastal stubs. MUST be &lt;= the provider's
+     *        halo width to stay seam-consistent (see {@link #computeMinLengthPrune()}).
      */
+    /** Back-compatible constructor (no minimum-length prune); delegates with {@code minRiverLengthCells = 0}. */
     public RiverRouting(float[] elevation, int rows, int cols, int cellSize,
                         int originX, int originZ, double seaLevelMeters, long seed,
                         double riverThreshold, double baseHalfWidth, double widthPerSqrtFlow,
                         double channelDepth, double waterBelowTerrain,
                         double maxSourceElevationMeters, double blocksPerMeter) {
+        this(elevation, rows, cols, cellSize, originX, originZ, seaLevelMeters, seed,
+             riverThreshold, baseHalfWidth, widthPerSqrtFlow, channelDepth, waterBelowTerrain,
+             maxSourceElevationMeters, blocksPerMeter, 0);
+    }
+
+    /**
+     * Canonical constructor.
+     * @param minRiverLengthCells minimum river-network length in cells (see the back-compat overload's note)
+     */
+    public RiverRouting(float[] elevation, int rows, int cols, int cellSize,
+                        int originX, int originZ, double seaLevelMeters, long seed,
+                        double riverThreshold, double baseHalfWidth, double widthPerSqrtFlow,
+                        double channelDepth, double waterBelowTerrain,
+                        double maxSourceElevationMeters, double blocksPerMeter,
+                        int minRiverLengthCells) {
         if (elevation.length != rows * cols) {
             throw new IllegalArgumentException("elevation length " + elevation.length + " != " + (rows * cols));
         }
@@ -275,11 +296,13 @@ public final class RiverRouting {
         this.waterBelowTerrain = waterBelowTerrain;
         this.maxSourceElevationMeters = maxSourceElevationMeters;
         this.blocksPerMeter = blocksPerMeter;
+        this.minRiverLengthCells = minRiverLengthCells;
 
         this.down = new int[rows * cols];
         this.up = new int[rows * cols];
         this.accum = new float[rows * cols];
         this.distToOcean = new float[rows * cols];
+        this.riverPruned = new boolean[rows * cols];
         this.rawFloorY = new int[rows * cols];
         this.monoFloorY = new int[rows * cols];
         this.nodeShiftCenti = new int[rows * cols];
@@ -293,6 +316,7 @@ public final class RiverRouting {
         computeAccumulation();
         computeUpstream();
         computeOceanDistance();
+        computeMinLengthPrune(); // pure river-mask post-filter: drop networks shorter than minRiverLengthCells
     }
 
     /**
@@ -512,6 +536,74 @@ public final class RiverRouting {
         }
     }
 
+    /**
+     * Minimum-river-length prune: drop entire river NETWORKS whose longest source-&gt;mouth chain is shorter
+     * than {@link #minRiverLengthCells} cells. Lets the provider lower {@link #riverThreshold} for a denser
+     * inland network WITHOUT also littering the map with 1-2 cell stubs -- a lone river cell whose only edge
+     * dives into the sea renders as a ~chunk-long nub (user: "a lot of single dot river highlights ... no more
+     * than a chunk in length ... make rivers have a minimum length").
+     *
+     * <p>Two linear passes over the RAW river cells ({@link #rawRiverCell}), keyed off the already-computed
+     * strictly-downhill {@code down[]} and the monotone {@code accum[]} (accum strictly increases along every
+     * flow edge -- {@code down} adds the source cell's flow plus its own count -- so it is a valid topological
+     * order, with no ties on an edge):</p>
+     * <ol>
+     *   <li><b>Upstream chain length</b> -- ascending accum (a cell's contributors, which carry less flow, are
+     *       final first): {@code chain[i]} = longest run of river cells from a source down to {@code i}.</li>
+     *   <li><b>Network length broadcast</b> -- descending accum (the mouth -- the most-downstream, highest-
+     *       accum river cell -- first): every cell inherits its mouth's chain length, i.e. the network's
+     *       longest stem. Prune a cell iff that stem is shorter than {@code minRiverLengthCells}.</li>
+     * </ol>
+     *
+     * <p><b>Pure mask:</b> writes only {@link #riverPruned}; {@code down}/{@code accum}/ocean-distance and the
+     * centreline geometry are untouched, so routing stays bit-identical and deterministic.</p>
+     *
+     * <p><b>Seam safety:</b> each region prunes over its OWN padded window, but the decision for any cell a
+     * region owns as an INNER cell is correct as long as {@code minRiverLengthCells} does not exceed the
+     * provider's halo width: an inner cell carries at least that many cells of routing context in every
+     * direction, so a network that truly reaches the minimum is always seen as long enough by the region that
+     * owns it. (A larger minimum could clip a long river near a seam and make it flicker between regions.)</p>
+     */
+    private void computeMinLengthPrune() {
+        if (minRiverLengthCells <= 1) {
+            return; // 1 is the floor (every network is at least its own 1 cell): nothing to prune
+        }
+        int n = rows * cols;
+        int[] chain = new int[n]; // longest upstream river-cell run ending at i; 0 == not a (raw) river cell
+        Integer[] order = new Integer[n];
+        for (int i = 0; i < n; i++) {
+            order[i] = i;
+            if (rawRiverCell(i)) {
+                chain[i] = 1; // a river cell is at minimum a 1-cell chain (itself)
+            }
+        }
+        // Ascending accum: every flow edge i->down[i] has accum[i] < accum[down[i]], so a cell's upstream
+        // contributors are always finalized before the cell they drain into.
+        java.util.Arrays.sort(order, (a, b) -> Float.compare(accum[a], accum[b]));
+        for (int k = 0; k < n; k++) {
+            int i = order[k];
+            if (chain[i] == 0) continue; // not a river
+            int d = down[i];
+            if (d >= 0 && chain[d] != 0 && chain[i] + 1 > chain[d]) {
+                chain[d] = chain[i] + 1; // extend the chain into the downstream river cell
+            }
+        }
+        // Descending accum: the mouth (highest accum in its network) is handled before its upstream cells, so
+        // each cell inherits the whole network's stem length from the cell it drains into.
+        int[] netLen = new int[n];
+        for (int k = n - 1; k >= 0; k--) {
+            int i = order[k];
+            if (chain[i] == 0) continue; // not a river
+            int d = down[i];
+            netLen[i] = (d >= 0 && chain[d] != 0) ? netLen[d] : chain[i]; // inherit downstream, else be the mouth
+        }
+        for (int i = 0; i < n; i++) {
+            if (chain[i] != 0 && netLen[i] < minRiverLengthCells) {
+                riverPruned[i] = true;
+            }
+        }
+    }
+
     private double nodeWorldX(int r, int c) {
         return originX + c * (double) cellSize + jitter(r, c, 0x9E37) * cellSize * 0.34;
     }
@@ -547,14 +639,23 @@ public final class RiverRouting {
         return ((h >>> 40) / (double) (1L << 24)) * 2.0 - 1.0;
     }
 
-    private boolean isRiverCell(int i) {
-        // Source-altitude clip: rivers only exist at/below the medium-altitude band, so one descending from a
-        // peak turns ON only once it drops below maxSourceElevationMeters (it "starts" at medium altitude and
-        // slithers down). Accumulation is still computed globally, so the river that appears already carries
-        // its full upstream drainage -> realistic width. A pure elevation threshold -> deterministic + seam-safe.
+    /**
+     * RAW river predicate (drainage + altitude band), BEFORE the minimum-length prune.
+     *
+     * <p>Source-altitude clip: rivers only exist at/below the medium-altitude band, so one descending from a
+     * peak turns ON only once it drops below maxSourceElevationMeters (it "starts" at medium altitude and
+     * slithers down). Accumulation is still computed globally, so the river that appears already carries its
+     * full upstream drainage -> realistic width. A pure elevation threshold -> deterministic + seam-safe.</p>
+     */
+    private boolean rawRiverCell(int i) {
         return down[i] >= 0 && accum[i] >= riverThreshold
                 && elevation[i] > seaLevelMeters
                 && elevation[i] <= maxSourceElevationMeters;
+    }
+
+    /** River predicate used everywhere: a raw river cell that survived the minimum-length network prune. */
+    private boolean isRiverCell(int i) {
+        return rawRiverCell(i) && !riverPruned[i];
     }
 
     private double halfWidthFor(double accumulation) {

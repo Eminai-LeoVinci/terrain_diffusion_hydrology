@@ -78,9 +78,24 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * wide. Lower further for still more/longer rivers (watch for the map filling with small tributaries);
      * raise back toward 40 if inland creeks get too busy. Pairs with {@link #SOURCE_MAX_BLOCK_Y} (the altitude
      * ceiling): raise that instead/as-well for higher-altitude headwaters, at the peak-perch risk its own note
-     * describes.
+     * describes. The stubby byproducts of a low threshold (lone cells that dive straight into the sea) are
+     * culled separately by {@link #MIN_RIVER_LENGTH_CELLS}, so this can stay low for density.
      */
     private static final double RIVER_THRESHOLD = 30.0;
+    /**
+     * Minimum river LENGTH, in coarse cells (one cell = cellSizeBlocks, ~512 @ scale 2). A river NETWORK
+     * whose longest source-&gt;mouth chain is shorter than this is dropped entirely by the routing core's
+     * minimum-length prune, so a low {@link #RIVER_THRESHOLD} buys a dense inland network without peppering
+     * the map with stubs: a lone river cell whose single edge dives into the sea renders as a ~chunk-long nub
+     * (user: "a lot of single dot river highlights ... no more than a chunk in length ... make rivers have a
+     * minimum length"). 3 drops 1- and 2-cell networks (the dots + the shortest single-edge stubs) while
+     * keeping every multi-cell river the lowered threshold gained. Lower to 2 to delete only the literal
+     * single dots; raise for a sparser map of just long rivers. MUST stay &lt;= {@link #HALO_CELLS}: an inner
+     * cell has that many cells of routing context each way, so a network meeting the minimum always reads as
+     * long enough in the region that owns it; a larger value could prune a long river near a region seam
+     * (flicker).
+     */
+    private static final int MIN_RIVER_LENGTH_CELLS = 3;
     /**
      * Source-altitude clip: rivers only exist at/below this block-Y. ROUND-34 LESSON: an ABSOLUTE cap is a
      * blunt instrument -- it truncates rivers running through perfectly good VALLEYS whose floor rises as it
@@ -1229,7 +1244,8 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 RIVER_THRESHOLD, BASE_HALF_WIDTH, WIDTH_PER_SQRT_FLOW,
                 0.0,  // channelDepth: handled in block space here, not in routing metres
                 0.0,  // waterBelowTerrain: water inset applied in block space (WATER_INSET_BLOCKS)
-                maxSourceElevationMeters, blocksPerMeter); // medium-altitude source clip + cost-routing scale
+                maxSourceElevationMeters, blocksPerMeter, // medium-altitude source clip + cost-routing scale
+                MIN_RIVER_LENGTH_CELLS);                  // drop sub-minimum-length networks (kills single-dot stubs)
         // Seat the water surface on the real fine valley floor via a MONOTONE per-node profile (probed
         // lazily at river nodes, cached). Keeps RiverRouting MC-free; see sampleFloorYAtWorld.
         routing.setFineFloorSampler(this::sampleFloorYAtWorld);
