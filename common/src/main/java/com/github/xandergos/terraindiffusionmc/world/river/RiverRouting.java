@@ -180,6 +180,20 @@ public final class RiverRouting {
     /** Lazy-cache "not yet computed" sentinel (distinct from {@link #UNKNOWN_FLOOR_Y}). */
     private static final int FLOOR_NOT_COMPUTED = Integer.MIN_VALUE;
     /**
+     * Provider-injected GLOBAL drainage tier (continental, world-anchored): per absolute-coarse-cell
+     * queries for the true distance-to-sea and the true upstream catchment, so a river whose sea (or whose
+     * full catchment) falls OUTSIDE this region's window still ramps to the real coast and stays detected
+     * across a region seam, instead of perching/ending inland. Indices are ABSOLUTE coarse cells:
+     * {@code absCellX} = column (X) = cj, {@code absCellZ} = row (Z) = ci. Null until
+     * {@link #setGlobalDrainageSampler} is called -> then behaviour is exactly today's.
+     */
+    public interface GlobalDrainageSampler {
+        /** Flow-distance to the sea in blocks at an absolute coarse cell, or {@code <0} if no sea found globally. */
+        double oceanDistanceBlocks(int absCellX, int absCellZ);
+        /** True (continental) drainage accumulation in cells at an absolute coarse cell. */
+        double accumulation(int absCellX, int absCellZ);
+    }
+    /**
      * How many nodes downstream the monotone fold looks to guarantee the floor descends. Bounds the fine
      * look-ahead (each step ~one cell), so a cold query forces at most ~this many fine tiles ahead. The
      * floor is exactly monotone within the window; across a window edge it can step up by at most one
@@ -228,6 +242,9 @@ public final class RiverRouting {
 
     /** Injected fine-ground sampler (null until set by the provider); see {@link FineFloorSampler}. */
     private volatile FineFloorSampler fineFloorSampler;
+    /** Injected global drainage tier (null until set); see {@link GlobalDrainageSampler}. Null => the
+     *  per-region distToOcean / accum are used unchanged (exactly today's behaviour). */
+    private volatile GlobalDrainageSampler globalDrainage;
     /** Lazy per-node raw fine floor (block Y), {@link #FLOOR_NOT_COMPUTED} until probed. Benign data race:
      *  a recompute yields the identical deterministic value and the heightmap fetch is itself cached/deduped. */
     private final int[] rawFloorY;
@@ -241,6 +258,13 @@ public final class RiverRouting {
      *  edge is identified by its SOURCE node {@code i} (valid since every call site uses {@code d == down[i]}).
      *  Benign data race: a recompute yields the identical deterministic value. */
     private final int[] edgeMidShiftCenti;
+    /** Lazy merged distance-to-sea (blocks): the per-region {@link #distToOcean} where it reaches the sea
+     *  in-window, else (in-window flow-distance to the pour cell) + the global tier's distance there.
+     *  {@code NaN} = not yet computed; otherwise {@code >=0} known or {@code <0} unknown. Benign data race. */
+    private final float[] mergedOceanDist;
+    /** Lazy cached global (continental) accumulation per cell from the tier; {@code NaN} = not yet computed.
+     *  Benign data race: a recompute yields the identical deterministic value. */
+    private final float[] globalAccumCache;
 
     /**
      * @param elevation     row-major elevation grid in metres ({@code rows*cols} entries)
@@ -307,10 +331,14 @@ public final class RiverRouting {
         this.monoFloorY = new int[rows * cols];
         this.nodeShiftCenti = new int[rows * cols];
         this.edgeMidShiftCenti = new int[rows * cols * EDGE_INTERIOR_STATIONS];
+        this.mergedOceanDist = new float[rows * cols];
+        this.globalAccumCache = new float[rows * cols];
         java.util.Arrays.fill(this.rawFloorY, FLOOR_NOT_COMPUTED);
         java.util.Arrays.fill(this.monoFloorY, FLOOR_NOT_COMPUTED);
         java.util.Arrays.fill(this.nodeShiftCenti, SHIFT_NOT_COMPUTED);
         java.util.Arrays.fill(this.edgeMidShiftCenti, EDGE_MID_NOT_COMPUTED);
+        java.util.Arrays.fill(this.mergedOceanDist, Float.NaN);
+        java.util.Arrays.fill(this.globalAccumCache, Float.NaN);
         fillDepressions();
         computeCostRouting();
         computeAccumulation();
@@ -648,7 +676,7 @@ public final class RiverRouting {
      * full upstream drainage -> realistic width. A pure elevation threshold -> deterministic + seam-safe.</p>
      */
     private boolean rawRiverCell(int i) {
-        return down[i] >= 0 && accum[i] >= riverThreshold
+        return down[i] >= 0 && effectiveAccum(i) >= riverThreshold
                 && elevation[i] > seaLevelMeters
                 && elevation[i] <= maxSourceElevationMeters;
     }
@@ -662,9 +690,79 @@ public final class RiverRouting {
         return baseHalfWidth + widthPerSqrtFlow * Math.sqrt(Math.max(0.0, accumulation));
     }
 
+    /** Absolute coarse-cell column (X) of local cell {@code i} -- region/halo-invariant (as {@link #jitter}). */
+    private int absCellCol(int i) { return originX / cellSize + (i % cols); }
+    /** Absolute coarse-cell row (Z) of local cell {@code i} -- region/halo-invariant (as {@link #jitter}). */
+    private int absCellRow(int i) { return originZ / cellSize + (i / cols); }
+
+    /**
+     * Accumulation used for river DETECTION and the reported flow strength: the per-region {@code accum[i]}
+     * raised to the global tier's true continental catchment when a tier is injected. Near a region seam the
+     * window undercounts a long river's drainage; maxing with the global value keeps the trunk above
+     * {@code riverThreshold} (so it continues across the seam toward the coast) and at its true width.
+     *
+     * <p><b>CRITICAL:</b> this feeds the threshold test and the reported {@code flowStrength} ONLY -- it is
+     * never written into {@code accum[]}, whose strictly-increasing order {@link #computeAccumulation()} and
+     * {@link #computeMinLengthPrune()} rely on. The prune runs in the constructor while the sampler is still
+     * null (sees the local accum), so raising accum afterwards can only revive seam-faded below-threshold
+     * cells -- never the short networks the prune removed.</p>
+     */
+    private double effectiveAccum(int i) {
+        GlobalDrainageSampler g = globalDrainage;
+        if (g == null) return accum[i];
+        float cached = globalAccumCache[i];
+        if (Float.isNaN(cached)) {
+            cached = (float) g.accumulation(absCellCol(i), absCellRow(i));
+            globalAccumCache[i] = cached; // benign race: identical deterministic value
+        }
+        return Math.max(accum[i], cached);
+    }
+
+    /**
+     * Distance-to-sea in blocks for cell {@code i}, MERGED with the global tier. If the per-region routing
+     * already reaches the sea in-window ({@code distToOcean[i] >= 0}) that exact value is kept. Otherwise the
+     * flow chain is walked down to the in-window pour cell {@code p} ({@code down<0}) and the result is
+     * (flow-distance {@code i->p}) + the global tier's distance at {@code p}. This is monotone-descending
+     * downstream by construction: every cell on the chain shares the same global datum at {@code p}, plus its
+     * own (decreasing) in-window distance to {@code p}. Returns {@code <0} if the global tier also found no
+     * sea. Lazy + cached (mirrors {@link #monoFloorY}) so it reads the sampler injected AFTER construction.
+     */
+    private double mergedOceanDist(int i) {
+        GlobalDrainageSampler g = globalDrainage;
+        if (g == null) return distToOcean[i];
+        float cached = mergedOceanDist[i];
+        if (!Float.isNaN(cached)) return cached;
+        double result;
+        if (distToOcean[i] >= 0f) {
+            result = distToOcean[i]; // per-region routing already reaches the sea here
+        } else {
+            double acc = 0.0;
+            int cur = i;
+            while (true) {
+                int d = down[cur];
+                if (d < 0) { // in-window pour cell: hand off to the global tier here
+                    double gd = g.oceanDistanceBlocks(absCellCol(cur), absCellRow(cur));
+                    result = (gd < 0.0) ? -1.0 : acc + gd;
+                    break;
+                }
+                int rc = cur / cols, cc = cur % cols, dr = d / cols, dc = d % cols;
+                double stepLen = (rc != dr && cc != dc) ? 1.4142135623730951 : 1.0;
+                acc += stepLen * cellSize;
+                cur = d;
+            }
+        }
+        mergedOceanDist[i] = (float) result; // benign race: identical deterministic value
+        return result;
+    }
+
     /** Inject the fine-ground sampler (provider-side). Call once after construction, before queries. */
     public void setFineFloorSampler(FineFloorSampler sampler) {
         this.fineFloorSampler = sampler;
+    }
+
+    /** Inject the global drainage tier (provider-side). Call once after construction, before queries. */
+    public void setGlobalDrainageSampler(GlobalDrainageSampler sampler) {
+        this.globalDrainage = sampler;
     }
 
     /** Lazy, cached raw fine floor (block Y) at node n's base world position; UNKNOWN if no sampler/data. */
@@ -871,15 +969,15 @@ public final class RiverRouting {
                 double dist = proj[0];
                 double t = proj[1];
 
-                double flow = accum[i];
+                double flow = effectiveAccum(i);
                 double halfWidth = halfWidthFor(flow);
                 if (dist < best.distanceBlocks) {
                     double topo = lerp(elevation[i], elevation[d], t);
                     double water = topo - waterBelowTerrain;
                     double bed = water - channelDepth;
-                    double di = distToOcean[i];
-                    double dd = distToOcean[d];
-                    double oceanDist = (di < 0f || dd < 0f) ? -1.0 : lerp(di, dd, t);
+                    double di = mergedOceanDist(i);
+                    double dd = mergedOceanDist(d);
+                    double oceanDist = (di < 0.0 || dd < 0.0) ? -1.0 : lerp(di, dd, t);
                     // Monotone fine valley floor at the nearest centreline point: lerp the per-node monotone
                     // floor along this edge. UNKNOWN if either endpoint lacks fine data (provider falls back).
                     int fi = monoFloorY(i);

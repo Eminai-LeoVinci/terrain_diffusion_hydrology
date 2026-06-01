@@ -209,6 +209,32 @@ public final class SyntheticMapFactory {
         return result;
     }
 
+    /**
+     * Elevation-only fast path for the river global-drainage tier: returns just channel 0 ({@code elev_sqrt})
+     * over the rectangle, skipping the four climate channels and their corrections. Each value is identical
+     * to {@link #sample}'s channel 0 (quantile-transformed Perlin -> signed-sqrt), ~5x cheaper. Coordinates
+     * are the model's coarse-pixel grid (one sample per coarse cell), x = column, y = row -- the same
+     * convention {@code WorldPipeline.coarseTile} uses.
+     *
+     * @return float[H][W] of elev_sqrt where H = y2-y1 (rows), W = x2-x1 (cols); {@code >0} land, {@code <0} sea.
+     */
+    public float[][] sampleElevSqrt(int x1, int y1, int x2, int y2) {
+        int H = y2 - y1;
+        int W = x2 - x1;
+        FastNoiseLite fnl = noises[0];
+        float[] nq = noiseQuantiles[0];
+        float[] dq = dataQuantiles[0];
+        float[][] out = new float[H][W];
+        for (int r = 0; r < H; r++) {
+            float[] row = out[r];
+            for (int c = 0; c < W; c++) {
+                float elev = interp(fnl.GetNoise(x1 + c, y1 + r), nq, dq);
+                row[c] = (float) (Math.signum(elev) * Math.sqrt(Math.abs(elev)));
+            }
+        }
+        return out;
+    }
+
     /** Linear interpolation matching numpy's np.interp: clamp at boundaries. */
     static float interp(float x, float[] xp, float[] fp) {
         int n = xp.length;

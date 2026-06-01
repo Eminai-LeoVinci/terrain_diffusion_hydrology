@@ -97,6 +97,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      */
     private static final int MIN_RIVER_LENGTH_CELLS = 3;
     /**
+     * Master switch for the GLOBAL drainage tier ({@link GlobalDrainageProvider}). When on, each region's
+     * {@link RiverRouting} is given a continental ocean-distance + catchment sampler so a river whose sea (or
+     * whose full catchment) lies beyond its ~72-cell window still ramps to the real coast and stays detected
+     * across a region seam (fixes "rivers end just shy of the ocean"). The tier is cheap (synthetic elevation
+     * field, no ML inference) and deterministic; set false to A/B against the pure per-region behaviour.
+     */
+    private static final boolean GLOBAL_ROUTING_ENABLED = true;
+    /**
      * Source-altitude clip: rivers only exist at/below this block-Y. ROUND-34 LESSON: an ABSOLUTE cap is a
      * blunt instrument -- it truncates rivers running through perfectly good VALLEYS whose floor rises as it
      * goes inland (a Y=150 valley floor between Y=250 peaks is a legit medium river, but a low cap chops it),
@@ -404,6 +412,9 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private final double blocksPerMeter;
     /** Coarse-elevation (metres) ceiling for river sources, derived from {@link #SOURCE_MAX_BLOCK_Y}. */
     private final double maxSourceElevationMeters;
+    /** Continental drainage tier feeding every region's {@link RiverRouting} a global ocean-distance +
+     *  catchment; null when {@link #GLOBAL_ROUTING_ENABLED} is false. */
+    private final GlobalDrainageProvider globalDrainage;
 
     /** regionKey -> routing (built lazily, deduplicated via FutureTask). */
     private final ConcurrentHashMap<Long, FutureTask<RiverRouting>> regions = new ConcurrentHashMap<>();
@@ -443,6 +454,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         this.blocksPerMeter = 1.0 / resolution;
         int seaLevelY = HeightConverter.convertToMinecraftHeight((short) 0, this.scale);
         this.maxSourceElevationMeters = (SOURCE_MAX_BLOCK_Y - seaLevelY) * resolution;
+        this.globalDrainage = GLOBAL_ROUTING_ENABLED ? new GlobalDrainageProvider(seed, this.scale) : null;
     }
 
     @Override
@@ -1249,6 +1261,12 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // Seat the water surface on the real fine valley floor via a MONOTONE per-node profile (probed
         // lazily at river nodes, cached). Keeps RiverRouting MC-free; see sampleFloorYAtWorld.
         routing.setFineFloorSampler(this::sampleFloorYAtWorld);
+        // Feed the continental tier so a river whose sea / catchment falls outside this region's window still
+        // ramps to the real coast and stays detected across seams (see GlobalDrainageProvider). World-anchored
+        // + deterministic; null when GLOBAL_ROUTING_ENABLED is false (then behaviour is exactly per-region).
+        if (globalDrainage != null) {
+            routing.setGlobalDrainageSampler(globalDrainage);
+        }
         return routing;
     }
 }
