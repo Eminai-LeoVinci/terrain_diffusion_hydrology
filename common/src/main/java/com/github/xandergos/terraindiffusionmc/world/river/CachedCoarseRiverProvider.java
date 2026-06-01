@@ -111,8 +111,15 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * valley. {@link #DOME_MAX_REACH} tracks this so a cave-mouth flank feathers over the same span.
      */
     private static final double BANK_TAPER_MAX_BLOCKS = 176.0;
-    /** Extra UPHILL-CUT apron reach per block of wall height -- taller cuts feather much WIDER so they round over into a gentle slope, never a wall. Nudged 2.2 -> 1.8 to bring terrain closer alongside the tighter base reach (still a grassy slope). */
-    private static final double FEATHER_PER_WALL_BLOCK = 1.8;
+    /** Extra UPHILL-CUT apron reach per block of wall height -- taller cuts feather WIDER so they round over
+     *  into a gentle slope, never a wall. Nudged 2.2 -> 1.8 -> 1.2: on CARVED land the height-scaled apron held
+     *  a wide, dead-flat smooth shelf that stepped down with the channel and read man-made/rectangular (user:
+     *  "the feather makes it flat for several blocks out... allow the landscape to be closer to the river when
+     *  its carved the land"). The narrower reach brings natural terrain back close to the water; the ease-out
+     *  {@link #bankRise} profile (steep off the waterline, flush at the top) keeps it a feathered 1-block-stepped
+     *  slope rather than a sheer wall (the steepest near-water grade stays at/under ~1 block per block for banks
+     *  up to ~20 tall). Lower further to hug tighter; raise if tall cuts ever cliff. */
+    private static final double FEATHER_PER_WALL_BLOCK = 1.2;
     /** Superseded by the smoothstep apron profile (rounds over at the hilltop); kept as a reference knob. */
     private static final double BANK_PROFILE_EXP = 1.7;
     /**
@@ -163,6 +170,18 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      * more flush rivers.
      */
     private static final int RIVER_INCISION_BLOCKS = 2;
+    /**
+     * Bank LIP height (blocks) -- how far the dry bank's innermost ring sits above the water surface, i.e. the
+     * height of the first "rail" at the channel edge. Decoupled from {@link #RIVER_INCISION_BLOCKS} (which stays
+     * the WATER-SEATING depth, an anti-flood knob) and lowered to 1: the shared value of 2 made the innermost
+     * rail a hard 2-block step up from the water with no intermediate course (user: "the inner rails are 2
+     * blocks tall when id like to see it step in 1 block increments"). At 1 the bank rises from the waterline in
+     * clean 1-block steps. A 1-block lip still fully contains a still pool -- the channel-edge column is already
+     * solid at the water level and the picker fills only {@code [bedY+1 .. waterSurfaceY]} (empty on any bank,
+     * whose {@code bedY >= waterSurfaceY+1}) -- so this is purely the visible rail height. Raise toward 2 if a
+     * bank ever weeps water over the lip; it never needs to exceed the seating depth.
+     */
+    private static final int BANK_LIP_BLOCKS = 1;
     /** Sentinel returned by {@link #sampleFineSurfaceY} when the fine heightmap tile isn't ready yet. */
     private static final int UNKNOWN_SURFACE_Y = Integer.MIN_VALUE;
     /**
@@ -695,7 +714,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                     ? localSurfaceY : waterSurfaceY + BANK_DEFAULT_WALL;
             double over = s.distanceBlocks - effHalfWidth;
             if (targetTopY > waterSurfaceY) {
-                // Uphill cut: gentle wide rounded slope from the waterline lip up to the real ground.
+                // Uphill cut: rounded slope that climbs off the waterline lip and rounds flush into the real ground.
                 int wallHeight = targetTopY - waterSurfaceY;
                 double bankReach = Math.min(BANK_TAPER_MAX_BLOCKS,
                         BANK_TAPER_BLOCKS + FEATHER_PER_WALL_BLOCK * wallHeight)
@@ -705,9 +724,15 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 }
                 double u = bankReach > 1e-6 ? over / bankReach : 1.0;   // 0 at the waterline, 1 at the apron top
                 double erodeAmp = EROSION_DEPTH * Math.min(1.0, wallHeight / EROSION_FULL_HEIGHT);
-                int rise = (int) Math.round(smoothstep01(u) * wallHeight
-                        + erodeAmp * erosionNoise(blockX, blockZ) * u); // eased ramp meets the ground flush, rougher higher up
-                bedY = waterSurfaceY + Math.max(RIVER_INCISION_BLOCKS, rise); // low containing lip at the edge
+                // bankRise (ease-out: steep off the lip, flush at the top) instead of smoothstep, whose flat toe
+                // laid a wide dead-flat shelf beside the water that stepped down with the channel and read
+                // man-made on carved land. ease-out climbs straight out of the lip so natural terrain comes back
+                // close to the water, then rounds flush into the ground. erosionWindow fades the gouges to 0 at
+                // BOTH ends (clean 1-block lip, flush top) so the cut never ends on a raised erosion ridge that
+                // cliffs to natural ground (the "guard rail with no feather"), while still roughing the mid-face.
+                int rise = (int) Math.round(bankRise(u) * wallHeight
+                        + erodeAmp * erosionNoise(blockX, blockZ) * erosionWindow(u));
+                bedY = waterSurfaceY + Math.max(BANK_LIP_BLOCKS, rise); // 1-block containing lip, then 1-block steps
             } else {
                 // DOWNHILL: the river is PERCHED above the land on this side (coarse routing ran it across a
                 // slope). The dry bank can't drop below the pool without spilling it, so the old code laid a
@@ -716,15 +741,15 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 // embankment, which reads as the cliff the river "rides" (user: "i need these to blend into
                 // the terrain by showing no stone. taper the land till it meet the ground" -- the wall is the
                 // perched DOWNHILL face, NOT the uphill cut). Instead taper that drop into a gentle grassy
-                // ramp: a smoothstep descent from the containing lip down to the local ground, mirroring the
+                // ramp: an ease-out bankRise descent from the containing lip down to the local ground, mirroring the
                 // uphill apron. The ramp surface stays ABOVE the real ground (a graded fill), so the carve
                 // leaves it (can only remove) and the foundation pass skins it the biome surface + supports
                 // it solid -- a grassy hillside, not a stone wall. Returned as a DRY column (the reported
                 // water surface is dropped TALUS_DRY_GAP_BLOCKS below the ramp top, so the fluid picker's
                 // [bedY-2, waterSurfaceY] water band is empty) so no water spills down the slope; the real
-                // channel water is held by the wet columns within the half-width. smoothstep hits 1 at
+                // channel water is held by the wet columns within the half-width. bankRise hits 1 at
                 // over==reach, so the ramp meets the natural ground flush there -- no residual step.
-                int lipY = waterSurfaceY + RIVER_INCISION_BLOCKS;        // containing lip at the channel edge
+                int lipY = waterSurfaceY + BANK_LIP_BLOCKS;              // 1-block containing lip at the channel edge
                 int dropHeight = lipY - targetTopY;                      // perch: lip height above local ground
                 double talusReach = Math.min(TALUS_MAX_REACH,
                         TALUS_BASE_BLOCKS + TALUS_RUN_PER_DROP * dropHeight)
@@ -734,8 +759,11 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 }
                 double u = talusReach > 1e-6 ? over / talusReach : 1.0;  // 0 at the lip, 1 where it meets ground
                 double erodeAmp = EROSION_DEPTH * Math.min(1.0, dropHeight / EROSION_FULL_HEIGHT);
-                int descent = (int) Math.round(smoothstep01(u) * dropHeight
-                        + erodeAmp * erosionNoise(blockX, blockZ) * u); // clean lip (contains water), rougher downslope
+                // Mirror the uphill bank: ease-out bankRise descent (drops off the lip, flush at the toe) +
+                // erosionWindow (gouges fade to 0 at the lip and where it meets ground) so the downhill fill
+                // ramp hugs the channel and dies flush into the natural ground, no flat berm or eroded toe step.
+                int descent = (int) Math.round(bankRise(u) * dropHeight
+                        + erodeAmp * erosionNoise(blockX, blockZ) * erosionWindow(u));
                 int talusSurfaceY = lipY - descent;                      // grassy ramp surface (>= local ground)
                 if (talusSurfaceY <= targetTopY) {
                     return null; // reached/below the natural ground: hand back to undisturbed terrain
@@ -997,6 +1025,33 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         if (u <= 0.0) return 0.0;
         if (u >= 1.0) return 1.0;
         return u * u * (3.0 - 2.0 * u);
+    }
+
+    /**
+     * Bank/talus rise profile in [0,1] -- ease-out quadratic {@code 2u - u^2}. Unlike {@link #smoothstep01}
+     * (flat at BOTH ends), this rises STEEPLY off the waterline lip (slope 2 at u=0) and rounds flush into the
+     * natural ground at the far end (slope 0 at u=1). The steep toe is the point: smoothstep's flat toe laid a
+     * wide dead-flat shelf beside the water that stepped down with the channel and read man-made/rectangular on
+     * carved land (user). ease-out keeps the terrain close to the water while still meeting the ground flush.
+     * Paired with the tightened reach ({@link #FEATHER_PER_WALL_BLOCK}=1.2) the steepest near-water grade stays
+     * at/under ~1 block per block for banks up to ~20 tall, so it still feathers in clean 1-block steps.
+     */
+    private static double bankRise(double u) {
+        if (u <= 0.0) return 0.0;
+        if (u >= 1.0) return 1.0;
+        return u * (2.0 - u);
+    }
+
+    /**
+     * Window in [0,1] applied to the bank/talus erosion noise: {@code 4u^2(1-u)}. Zero at BOTH ends with a
+     * gentle quadratic ramp off u=0, so the eroded gouges vanish at the waterline lip (clean 1-block rail) and
+     * at the apron top / talus toe (flush meeting with natural ground -- no raised erosion ridge that would
+     * cliff off as a "guard rail with no feather"), while keeping full gouge strength across the mid-face (the
+     * value matches the old linear {@code u} weighting at u=0.5, so tall cliffs erode as before). Peak at u=2/3.
+     */
+    private static double erosionWindow(double u) {
+        if (u <= 0.0 || u >= 1.0) return 0.0;
+        return 4.0 * u * u * (1.0 - u);
     }
 
     /** Mixed-wavelength deterministic erosion field in ~[-1, 1] -- block-scale gouges/ledges so a carved
