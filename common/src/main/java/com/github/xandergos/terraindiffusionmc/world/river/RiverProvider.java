@@ -39,20 +39,31 @@ public interface RiverProvider {
          * so the explorer overlay can tint the whole cave network a distinct colour. Defaults false.
          */
         public final boolean isCave;
+        /**
+         * True iff this column is part of a LUSH cave feature (currently the domed source-cavity lake), so the
+         * post-gen foundation pass skins its bed + shore green (moss / azalea) instead of bare cave rock. The
+         * carve and the explorer overlay ignore it; it only steers the skinning. Defaults false.
+         */
+        public final boolean isLush;
 
         public RiverColumn(int waterSurfaceY, int bedY) {
-            this(waterSurfaceY, bedY, OPEN_SKY, false);
+            this(waterSurfaceY, bedY, OPEN_SKY, false, false);
         }
 
         public RiverColumn(int waterSurfaceY, int bedY, int ceilY) {
-            this(waterSurfaceY, bedY, ceilY, false);
+            this(waterSurfaceY, bedY, ceilY, false, false);
         }
 
         public RiverColumn(int waterSurfaceY, int bedY, int ceilY, boolean isCave) {
+            this(waterSurfaceY, bedY, ceilY, isCave, false);
+        }
+
+        public RiverColumn(int waterSurfaceY, int bedY, int ceilY, boolean isCave, boolean isLush) {
             this.waterSurfaceY = waterSurfaceY;
             this.bedY = bedY;
             this.ceilY = ceilY;
             this.isCave = isCave;
+            this.isLush = isLush;
         }
     }
 }

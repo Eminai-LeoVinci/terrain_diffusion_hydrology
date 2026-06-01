@@ -279,6 +279,19 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final int CAVE_MIN_DROP_BLOCKS = 30;
     /** Local terrain slope (blocks/block) at/under which the land reads as a flat basin -- the end lake. */
     private static final double CAVE_FLAT_SLOPE_BLOCKS_PER_BLOCK = 0.06;
+
+    // --- Cave SOURCE CAVITY: the domed, submerged STARTING LAKE at each spring ("Large hall" preset) ---
+    /** Radius (blocks) of the source lake's water pool. Within it the floor is a bowl; beyond it a dry shore. */
+    private static final double CAVE_LAKE_RADIUS_BLOCKS = 18.0;
+    /** Water depth (blocks) at the lake centre; the bowl shallows parabolically to 0 at the pool rim. */
+    private static final int CAVE_LAKE_DEPTH_BLOCKS = 8;
+    /** Air clearance (blocks) of the rock dome above the water at the chamber centre. */
+    private static final int CAVE_DOME_CLEARANCE_BLOCKS = 18;
+    /** Horizontal reach (blocks) of the dome from the lake centre; past where it meets the rising floor the
+     *  chamber wall closes to solid rock. Doubles as the footprint radius for finding the nearest source. */
+    private static final double CAVE_DOME_RADIUS_BLOCKS = 34.0;
+    /** Gentle rise (blocks per block) of the dry shore beyond the pool rim, climbing toward the chamber wall. */
+    private static final double CAVE_SHORE_SLOPE = 0.5;
     /**
      * Blocks of (smoothed fine) rock that must loom above the river's water surface before the river
      * bores a CAVE through it rather than the carve open-cutting a canyon up to the surface. A large
@@ -517,6 +530,21 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         }
         if (routing == null) {
             return null;
+        }
+
+        // CAVE SOURCE CAVITY first: the domed, roofed, submerged STARTING LAKE around each high spring. If this
+        // column lies inside a cavity footprint, carve the chamber and return -- it OWNS the column (the channel
+        // + surface massaging below are skipped). Returns null at the chamber rim/wall (dome met the floor) or
+        // where fine data is missing, so the column then falls through to the cave CHANNEL carve -- which is
+        // exactly how the river drains OUT of the lake and heads downstream.
+        if (CAVE_RIVERS_ENABLED) {
+            RiverRouting.CaveSource cavSrc = routing.sampleCaveSource(blockX, blockZ, CAVE_DOME_RADIUS_BLOCKS);
+            if (cavSrc != null) {
+                RiverColumn cavity = carveSourceCavity(blockX, blockZ, cavSrc);
+                if (cavity != null) {
+                    return cavity;
+                }
+            }
         }
 
         // CAVE rivers first: a sparse high-mountain spring network with a GRADIENT water surface. If this
@@ -877,6 +905,80 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // so open water is never carved ("no Moses").
 
         return new RiverColumn(waterSurfaceY, bedY, RiverColumn.OPEN_SKY, isCave);
+    }
+
+    /**
+     * Carve the domed, submerged STARTING LAKE around a cave spring. Given this column's horizontal distance
+     * to the lake centre ({@code src.distanceBlocks}) and the still-water level ({@code src.lakeSurfaceMeters}),
+     * shape a parabolic water bowl ringed by a gentle dry shore, all enclosed under a rock dome that eases down
+     * to meet the floor at the chamber rim. The column is roofed (finite {@code ceilY}) and flagged LUSH so the
+     * foundation pass skins the bed + shore green. Returns {@code null} at the rim/wall (the dome has met the
+     * rising floor -> solid rock) or where the fine surface is unknown (so we cannot guarantee the dome stays
+     * under the terrain) -- the column then falls through to the channel carve, which drains the lake out.
+     */
+    private RiverColumn carveSourceCavity(int blockX, int blockZ, RiverRouting.CaveSource src) {
+        double d = src.distanceBlocks;
+
+        double clampedMeters = Math.max(-32768.0, Math.min(32767.0, src.lakeSurfaceMeters));
+        int lakeSurfaceY = HeightConverter.convertToMinecraftHeight((short) Math.round(clampedMeters), scale)
+                - WATER_INSET_BLOCKS;
+
+        // The dome roof must stay UNDER the (smoothed) fine terrain so it never punches a skylight; with no
+        // fine data here we cannot guarantee that, so skip the cavity for this column (it falls through).
+        FineTile fineTile = fetchFineTile(blockX, blockZ);
+        if (fineTile == null) {
+            return null;
+        }
+        FineStats fineStats = sampleFineStats(fineTile, blockX, blockZ, FINE_SMOOTH_RADIUS);
+        if (fineStats == null || fineStats.gradeY == UNKNOWN_SURFACE_Y) {
+            return null;
+        }
+        int fineSurfaceY = fineStats.gradeY;
+
+        // FLOOR: a parabolic water bowl within the lake radius (deepest at the centre, rising to the waterline
+        // at the pool rim), then a gentle dry shore climbing beyond it toward the chamber wall.
+        int floorY;
+        boolean wet;
+        if (d <= CAVE_LAKE_RADIUS_BLOCKS) {
+            double frac = CAVE_LAKE_RADIUS_BLOCKS > 1e-6 ? d / CAVE_LAKE_RADIUS_BLOCKS : 1.0;
+            int depth = (int) Math.round(CAVE_LAKE_DEPTH_BLOCKS * (1.0 - frac * frac));
+            if (depth > 0) {
+                floorY = lakeSurfaceY - depth;
+                wet = true;
+            } else {
+                floorY = lakeSurfaceY; // exact pool rim: floor sits at the waterline
+                wet = false;
+            }
+        } else {
+            double over = d - CAVE_LAKE_RADIUS_BLOCKS;
+            floorY = lakeSurfaceY + 1 + (int) Math.round(over * CAVE_SHORE_SLOPE);
+            wet = false;
+        }
+
+        // DOME: a half-ellipsoid roof, tallest at the centre, easing to the waterline by the dome radius and
+        // bumped per column like the bore ceiling; clamped to keep >= CEIL_MIN_ROOF rock above it (no skylight).
+        double domeFrac = CAVE_DOME_RADIUS_BLOCKS > 1e-6 ? d / CAVE_DOME_RADIUS_BLOCKS : 1.0;
+        double domeProfile = Math.sqrt(Math.max(0.0, 1.0 - domeFrac * domeFrac));
+        int ceilY = lakeSurfaceY + (int) Math.round(CAVE_DOME_CLEARANCE_BLOCKS * domeProfile)
+                + ceilingBump(blockX, blockZ);
+        int maxCeilY = fineSurfaceY - CEIL_MIN_ROOF;
+        if (ceilY > maxCeilY) {
+            ceilY = maxCeilY;
+        }
+
+        // Where the dome has descended onto the rising floor (the chamber rim/wall), there is no chamber here
+        // -> solid rock. Return null so the column falls through to the channel carve (the lake's outflow).
+        if (ceilY - floorY < CEIL_MIN_HEADROOM) {
+            return null;
+        }
+
+        if (wet) {
+            // Water-bowl column: the lake fills floorY..lakeSurfaceY; roofed + lush.
+            return new RiverColumn(lakeSurfaceY, floorY, ceilY, true, true);
+        }
+        // Dry shore/wall under the dome: report the water surface below the floor so the picker lays no water
+        // here (the lake itself is held by the wet bowl columns); roofed + lush so the shore is skinned green.
+        return new RiverColumn(floorY - TALUS_DRY_GAP_BLOCKS, floorY, ceilY, true, true);
     }
 
     /**

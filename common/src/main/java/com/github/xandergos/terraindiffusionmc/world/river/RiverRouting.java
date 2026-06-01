@@ -1043,6 +1043,61 @@ public final class RiverRouting {
         return best;
     }
 
+    /** Result of {@link #sampleCaveSource}: the nearest cave spring's distance + its lake-surface level. */
+    public static final class CaveSource {
+        /** Horizontal distance (blocks) from the queried column to the lake centre (the displaced source node). */
+        public final double distanceBlocks;
+        /** The source lake's still-water surface, in metres (= the source cell's gradient water = surface - roof). */
+        public final double lakeSurfaceMeters;
+        public CaveSource(double distanceBlocks, double lakeSurfaceMeters) {
+            this.distanceBlocks = distanceBlocks;
+            this.lakeSurfaceMeters = lakeSurfaceMeters;
+        }
+    }
+
+    /**
+     * Nearest cave SOURCE (spring) whose centre lies within {@code maxRadiusBlocks} of this column, for the
+     * domed source-cavity (starting-lake) carve -- or {@code null} if none. The centre is the DISPLACED source
+     * node, i.e. the very point {@link #sampleCaveColumn}'s spline edge flows out of, so the lake and its
+     * outflow channel line up. Scans the same +/-2 cell window as {@link #sampleCaveColumn}: at any world scale
+     * a coarse cell spans hundreds of blocks, so a cavity (tens of blocks) always falls inside that reach.
+     * Returns {@code null} when cave rivers are not set up for this region.
+     */
+    public CaveSource sampleCaveSource(double worldX, double worldZ, double maxRadiusBlocks) {
+        CaveRiverRouting caves = caveRivers;
+        if (caves == null) {
+            return null;
+        }
+        int cc = (int) Math.floor((worldX - originX) / (double) cellSize);
+        int cr = (int) Math.floor((worldZ - originZ) / (double) cellSize);
+        double bestDist = maxRadiusBlocks;
+        double bestWater = Double.NaN;
+        double[] out = new double[2];
+        for (int r = cr - 2; r <= cr + 2; r++) {
+            for (int c = cc - 2; c <= cc + 2; c++) {
+                if (!inBounds(r, c)) {
+                    continue;
+                }
+                int i = idx(r, c);
+                if (!caves.isSource(i)) {
+                    continue;
+                }
+                dispNode(i, out); // displaced (meandered) source-node world position -- matches the channel start
+                double dx = worldX - out[0];
+                double dz = worldZ - out[1];
+                double dist = Math.sqrt(dx * dx + dz * dz);
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    bestWater = caves.waterMeters(i);
+                }
+            }
+        }
+        if (Double.isNaN(bestWater)) {
+            return null;
+        }
+        return new CaveSource(bestDist, bestWater);
+    }
+
     /** @return {distance, t} where t in [0,1] is the projection parameter along segment a->b. */
     private static double[] projectToSegment(double px, double pz, double ax, double az, double bx, double bz) {
         double vx = bx - ax;

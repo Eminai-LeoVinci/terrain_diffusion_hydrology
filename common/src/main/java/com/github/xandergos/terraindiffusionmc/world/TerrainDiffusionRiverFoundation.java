@@ -79,6 +79,7 @@ public final class TerrainDiffusionRiverFoundation {
                 }
                 boolean cave = rc.ceilY != RiverProvider.RiverColumn.OPEN_SKY;
                 boolean wet = bedY <= rc.waterSurfaceY; // bed at/below the waterline = underwater channel (incl. edge)
+                boolean lush = rc.isLush; // domed source-cavity lake: skin the bed + shore green, not bare rock
                 short biome = tile.biomeAt(x, z);
 
                 // Find the top solid block at/just below the bed (water sits above a wet bed; the dry
@@ -110,15 +111,29 @@ public final class TerrainDiffusionRiverFoundation {
                     fillCave = false;
                 }
 
-                paintBand(chunk, mutable, x, z, bedTop, minY, kind, biome, cave);
+                paintBand(chunk, mutable, x, z, bedTop, minY, kind, biome, cave, lush);
                 support(chunk, mutable, x, z, bedTop - SUBSTRATE_DEPTH, minY, fillCave);
+                // Lush source-cavity shore: scatter greenery (and a faint placeholder light) on the dry top.
+                if (lush && !wet) {
+                    int aboveY = bedTop + 1;
+                    if (aboveY > minY && aboveY <= maxY) {
+                        mutable.set(x, aboveY, z);
+                        if (chunk.getBlockState(mutable).isAir()) {
+                            BlockState plant = lushPlant(x, z);
+                            if (plant != null) {
+                                chunk.setBlockState(mutable, plant, 0);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
     /** Lay the {@link #SUBSTRATE_DEPTH}-thick top band for a column, choosing material by {@code kind}. */
     private static void paintBand(ChunkAccess chunk, BlockPos.MutableBlockPos mutable,
-                                  int x, int z, int bedTop, int minY, int kind, short biome, boolean cave) {
+                                  int x, int z, int bedTop, int minY, int kind, short biome, boolean cave,
+                                  boolean lush) {
         for (int k = 0; k < SUBSTRATE_DEPTH; k++) {
             int y = bedTop - k;
             if (y < minY) {
@@ -129,11 +144,18 @@ public final class TerrainDiffusionRiverFoundation {
             if (!(st.isAir() || isSolidGround(st))) {
                 continue; // never overwrite a fluid
             }
-            BlockState repl = switch (kind) {
-                case BAND_CAVE_RIM -> caveRock(x, y, z);
-                case BAND_LAND_BANK -> (k == 0 ? biomeTop(biome) : biomeFiller(biome));
-                default -> substrate(biome, cave, k, x, y, z);
-            };
+            BlockState repl;
+            if (lush && kind == BAND_BED) {
+                repl = lushBed(k, x, z);      // domed-lake bed: moss / clay over mossy rock
+            } else if (lush && kind == BAND_CAVE_RIM) {
+                repl = lushShore(k, x, z);    // domed-lake shore: a mossy beach, not bare cave rock
+            } else {
+                repl = switch (kind) {
+                    case BAND_CAVE_RIM -> caveRock(x, y, z);
+                    case BAND_LAND_BANK -> (k == 0 ? biomeTop(biome) : biomeFiller(biome));
+                    default -> substrate(biome, cave, k, x, y, z);
+                };
+            }
             chunk.setBlockState(mutable, repl, 0);
         }
     }
@@ -244,6 +266,41 @@ public final class TerrainDiffusionRiverFoundation {
         if (r < 0.72) return Blocks.TUFF.defaultBlockState();
         if (r < 0.90) return Blocks.MOSSY_COBBLESTONE.defaultBlockState();
         return Blocks.MOSS_BLOCK.defaultBlockState();
+    }
+
+    /** Lush LAKE-BED substrate for the domed source cavity: moss / clay up top, mossy / tuff deeper. */
+    private static BlockState lushBed(int depth, int x, int z) {
+        double r = noise(x, z, 0x1A1A_00 + depth);
+        if (depth == 0) {
+            if (r < 0.50) return Blocks.MOSS_BLOCK.defaultBlockState();
+            if (r < 0.78) return Blocks.CLAY.defaultBlockState();
+            return Blocks.GRAVEL.defaultBlockState();
+        }
+        if (r < 0.45) return Blocks.MOSS_BLOCK.defaultBlockState();
+        if (r < 0.72) return Blocks.MOSSY_COBBLESTONE.defaultBlockState();
+        if (r < 0.88) return Blocks.CLAY.defaultBlockState();
+        return Blocks.TUFF.defaultBlockState();
+    }
+
+    /** Lush SHORE skin for the domed source cavity: a mossy / grassy beach (greened, not bare cave rock). */
+    private static BlockState lushShore(int depth, int x, int z) {
+        double r = noise(x, z, 0x2B2B_00 + depth);
+        if (depth == 0) {
+            return r < 0.80 ? Blocks.MOSS_BLOCK.defaultBlockState() : Blocks.GRASS_BLOCK.defaultBlockState();
+        }
+        if (r < 0.55) return Blocks.DIRT.defaultBlockState();
+        if (r < 0.80) return Blocks.MOSS_BLOCK.defaultBlockState();
+        return Blocks.COARSE_DIRT.defaultBlockState();
+    }
+
+    /** Sparse greenery / faint placeholder light placed on a dry lush shore top (null = leave it bare moss). */
+    private static BlockState lushPlant(int x, int z) {
+        double r = noise(x, z, 0x3C3C_00);
+        if (r < 0.04) return Blocks.GLOWSTONE.defaultBlockState();        // sparse ambient light (placeholder)
+        if (r < 0.11) return Blocks.FLOWERING_AZALEA.defaultBlockState();
+        if (r < 0.24) return Blocks.AZALEA.defaultBlockState();
+        if (r < 0.46) return Blocks.MOSS_CARPET.defaultBlockState();
+        return null; // bare moss
     }
 
     /** Block used to backfill a support embankment beneath the band; blends with cave rock when boring. */
