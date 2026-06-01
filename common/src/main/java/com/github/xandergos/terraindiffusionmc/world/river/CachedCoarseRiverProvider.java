@@ -737,7 +737,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 double erodeAmp = EROSION_DEPTH * Math.min(1.0, domeHeight / EROSION_FULL_HEIGHT);
                 int domeSurfaceY = mouthY + (int) Math.round(domeProfile * domeHeight
                         + erodeAmp * erosionNoise(blockX, blockZ) * t); // erosion grows outward -> stepped/terraced face, clean rim
-                return new RiverColumn(waterSurfaceY, domeSurfaceY); // OPEN-SKY dry rounded arch/hill
+                return new RiverColumn(waterSurfaceY, domeSurfaceY, RiverColumn.OPEN_SKY, isCave); // OPEN-SKY dry rounded arch/hill
             }
 
             // Wide-U cross-section: ONE parabola for the solid floor across the whole bore -- deepest at
@@ -751,7 +751,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             double bowl = -MAX_CHANNEL_DEPTH_BLOCKS
                     + Math.pow(frac, CAVE_WALL_EXP) * (MAX_CHANNEL_DEPTH_BLOCKS + wallRise);
             int caveBedY = waterSurfaceY + (int) Math.round(bowl);
-            return new RiverColumn(waterSurfaceY, caveBedY, ceilY);
+            return new RiverColumn(waterSurfaceY, caveBedY, ceilY, isCave);
             }
             // else (mouthLon < MOUTH_OPEN_ZONE): inside a cave's entrance zone -> fall through to the
             // open-cut apron so the mouth cliff ramps down to the water instead of boring under a wall.
@@ -866,7 +866,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 }
                 // DRY column: pin the reported water surface just under the ramp top so the picker places no
                 // water on the slope. ceilY stays OPEN_SKY (2-arg) -> the foundation skins it BAND_LAND_BANK.
-                return new RiverColumn(talusSurfaceY - TALUS_DRY_GAP_BLOCKS, talusSurfaceY);
+                return new RiverColumn(talusSurfaceY - TALUS_DRY_GAP_BLOCKS, talusSurfaceY, RiverColumn.OPEN_SKY, isCave);
             }
         }
         // The water SURFACE is floored at sea level (above), but the BED is deliberately NOT clamped
@@ -876,7 +876,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // This does NOT trench the sea: the ocean-biome gate above stops emission at the real ocean,
         // so open water is never carved ("no Moses").
 
-        return new RiverColumn(waterSurfaceY, bedY);
+        return new RiverColumn(waterSurfaceY, bedY, RiverColumn.OPEN_SKY, isCave);
     }
 
     /**
@@ -1251,6 +1251,53 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             }
         }
         return flow;
+    }
+
+    /**
+     * Per-cell CAVE-river mask for a coarse window — backs the explorer's cave overlay, exactly as
+     * {@link #riverFlowGrid} backs the surface overlay (same tiling, same {@link #regionFor} dedup, same
+     * row-major {@code (ci0+r, cj0+c) -> [r*W + c]} indexing). {@code true} where the cell carries a cave
+     * channel, {@code false} otherwise. The cave network never accumulates surface flow, so it is absent
+     * from {@code riverFlowGrid}; this is its parallel preview. All-{@code false} when caves are disabled.
+     */
+    public boolean[] caveRiverGrid(int ci0, int ci1, int cj0, int cj1) {
+        int H = Math.max(0, ci1 - ci0);
+        int W = Math.max(0, cj1 - cj0);
+        boolean[] cave = new boolean[H * W];
+        if (!CAVE_RIVERS_ENABLED) {
+            return cave; // caves off: nothing to draw
+        }
+        java.util.HashSet<Long> failedRegions = new java.util.HashSet<>();
+        for (int r = 0; r < H; r++) {
+            int ci = ci0 + r;
+            int regionRow = Math.floorDiv(ci + REGION_CELLS / 2, REGION_CELLS);
+            int fr0 = regionFetchOrigin(regionRow);
+            for (int c = 0; c < W; c++) {
+                int cj = cj0 + c;
+                int regionCol = Math.floorDiv(cj + REGION_CELLS / 2, REGION_CELLS);
+                long rkey = (((long) regionRow) << 32) | (regionCol & 0xffffffffL);
+                if (failedRegions.contains(rkey)) {
+                    continue;
+                }
+                RiverRouting routing;
+                try {
+                    routing = regionFor(regionRow, regionCol);
+                } catch (Exception e) {
+                    failedRegions.add(rkey); // already logged in regionFor; don't re-attempt this call
+                    continue;
+                }
+                if (routing == null) {
+                    continue;
+                }
+                int fc0 = regionFetchOrigin(regionCol);
+                int lr = ci - fr0;
+                int lc = cj - fc0;
+                if (lr >= 0 && lr < routing.rows() && lc >= 0 && lc < routing.cols() && routing.caveRiverAt(lr, lc)) {
+                    cave[r * W + c] = true;
+                }
+            }
+        }
+        return cave;
     }
 
     private RiverRouting regionFor(int regionRow, int regionCol) throws Exception {

@@ -30,15 +30,29 @@ public interface RiverProvider {
          * leaves the rock above intact as a roof, so the river runs through a tunnel, not a canyon.
          */
         public final int ceilY;
+        /**
+         * True iff this column belongs to a CAVE river (the high-mountain gradient-dive network); false
+         * for an ordinary surface river. Deliberately independent of {@link #ceilY}: a cave river is
+         * roofed ({@code ceilY} finite) where it runs under high terrain but OPEN
+         * ({@code ceilY == OPEN_SKY}) where its dive has daylighted, so the two cannot be told apart by
+         * {@code ceilY} alone. The carve ignores this flag (it reads only the three Y values); it exists
+         * so the explorer overlay can tint the whole cave network a distinct colour. Defaults false.
+         */
+        public final boolean isCave;
 
         public RiverColumn(int waterSurfaceY, int bedY) {
-            this(waterSurfaceY, bedY, OPEN_SKY);
+            this(waterSurfaceY, bedY, OPEN_SKY, false);
         }
 
         public RiverColumn(int waterSurfaceY, int bedY, int ceilY) {
+            this(waterSurfaceY, bedY, ceilY, false);
+        }
+
+        public RiverColumn(int waterSurfaceY, int bedY, int ceilY, boolean isCave) {
             this.waterSurfaceY = waterSurfaceY;
             this.bedY = bedY;
             this.ceilY = ceilY;
+            this.isCave = isCave;
         }
     }
 }

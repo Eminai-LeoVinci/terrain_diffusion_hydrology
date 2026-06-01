@@ -1288,6 +1288,13 @@ public final class RiverRouting {
     public float elevationAt(int r, int c) { return elevation[idx(r, c)]; }
     public int downAt(int r, int c) { return down[idx(r, c)]; }
     public boolean riverAt(int r, int c) { return isRiverCell(idx(r, c)); }
+    /** True iff this cell carries a CAVE-river channel (the high-mountain gradient-dive network). Mirrors
+     *  {@link #riverAt} for the surface network so the explorer can preview the cave overlay; false when
+     *  caves are disabled (no {@link CaveRiverRouting} built for this region). */
+    public boolean caveRiverAt(int r, int c) {
+        CaveRiverRouting caves = caveRivers;
+        return caves != null && caves.isPathCell(idx(r, c));
+    }
     public int rawFloorYAt(int r, int c) { return rawFloorY(idx(r, c)); }
     public int monoFloorYAt(int r, int c) { return monoFloorY(idx(r, c)); }
     public double nodeShiftAt(int r, int c) { return nodeShift(idx(r, c)); }

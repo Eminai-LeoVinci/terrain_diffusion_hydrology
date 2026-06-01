@@ -288,7 +288,8 @@ public final class ExplorerServer {
      *
      * <p>Query params {@code ci0, ci1, cj0, cj1} match {@code coarse.png}, so the returned image is
      * pixel-aligned with it (one pixel per coarse cell). River cells are tinted cyan&rarr;white by
-     * {@code log(flow accumulation)} so major trunks stand out from minor streams; every non-river
+     * {@code log(flow accumulation)} so major trunks stand out from minor streams, and cave-river cells
+     * are a distinct darker blue so they read apart from the surface network; every non-river
      * cell is fully transparent. Returns a fully transparent image when no routing-backed provider is
      * installed (e.g. before any world has loaded), so the client can request it unconditionally.</p>
      */
@@ -326,6 +327,18 @@ public final class ExplorerServer {
                     rgba[2][i] = 0.95f + 0.05f * t;
                     rgba[3][i] = 0.85f; // mostly opaque so the network reads over any base channel
                 }
+                // CAVE rivers: the high-mountain gradient-dive network carries no surface flow, so it is
+                // absent above. Paint its cells a distinct DARKER blue (vs the cyan->white surface trunks)
+                // so the two read apart at a glance. Flat-shaded (no accumulation tier) -- it is a sparse
+                // spring network; takes precedence on the rare cell shared with a surface river.
+                boolean[] cave = cc.caveRiverGrid(ci0, ci1, cj0, cj1);
+                for (int i = 0; i < H * W; i++) {
+                    if (!cave[i]) continue;
+                    rgba[0][i] = 0.06f;
+                    rgba[1][i] = 0.15f;
+                    rgba[2][i] = 0.65f;
+                    rgba[3][i] = 0.90f; // mostly opaque deep blue
+                }
             }
 
             byte[] png = toPng(rgba, H, W);
@@ -347,7 +360,8 @@ public final class ExplorerServer {
      * image covers the same native-block area and lines up when stretched over it. Rendered at a
      * coarser stride than the detail map (one overlay pixel per few blocks) to stay snappy on the
      * HTTP thread; rivers are several blocks wide so they still read clearly. Wet channel columns are
-     * tinted cyan; everything else (banks, land, ocean) is fully transparent. Faithful to what carves:
+     * tinted cyan, with CAVE-river columns a darker blue so they read apart; everything else (banks,
+     * land, ocean) is fully transparent. Faithful to what carves:
      * it queries the very same {@link RiverProvider#sample} the world generator uses (ocean gate and
      * all). Transparent when no routing-backed provider is installed.
      */
@@ -390,10 +404,21 @@ public final class ExplorerServer {
                             continue; // null = no river / ocean; bed above surface = dry bank
                         }
                         int idx = r * W + c;
-                        rgba[0][idx] = 0.20f;
-                        rgba[1][idx] = 0.85f;
-                        rgba[2][idx] = 0.98f;
-                        rgba[3][idx] = 0.80f; // mostly opaque so the channel reads over the relief
+                        if (col.isCave) {
+                            // CAVE river: a distinct DARKER blue (matches the coarse overlay) so the cave
+                            // network -- buried bore AND daylighted stretches alike -- reads apart from the
+                            // cyan surface channels. col.isCave covers the whole network, where col.ceilY
+                            // alone could not tell a daylighted cave from an ordinary surface river.
+                            rgba[0][idx] = 0.06f;
+                            rgba[1][idx] = 0.15f;
+                            rgba[2][idx] = 0.65f;
+                            rgba[3][idx] = 0.85f; // mostly opaque deep blue
+                        } else {
+                            rgba[0][idx] = 0.20f;
+                            rgba[1][idx] = 0.85f;
+                            rgba[2][idx] = 0.98f;
+                            rgba[3][idx] = 0.80f; // mostly opaque so the channel reads over the relief
+                        }
                     }
                 }
             }
