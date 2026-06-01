@@ -69,8 +69,18 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final int HALO_CELLS = 12;
 
     // --- River-network tuning (calibration knobs; expect in-game iteration) ---
-    /** Drainage accumulation (in cells) an edge needs before it counts as a river. Lower = more rivers. */
-    private static final double RIVER_THRESHOLD = 40.0;
+    /**
+     * Drainage accumulation (in cells) an edge needs before it counts as a river. Lower = MORE rivers, and
+     * each river turns ON further UPSTREAM (a river "starts" at the cell where its growing accumulation first
+     * crosses this), so lowering it also pushes sources further INLAND and lengthens existing rivers (user:
+     * "allow for more rivers to start inland"). Nudged 40 -> 30: a denser inland network without dropping to
+     * thread-thin creeks -- width scales with sqrt(accum), so a threshold-30 source still opens ~15 blocks
+     * wide. Lower further for still more/longer rivers (watch for the map filling with small tributaries);
+     * raise back toward 40 if inland creeks get too busy. Pairs with {@link #SOURCE_MAX_BLOCK_Y} (the altitude
+     * ceiling): raise that instead/as-well for higher-altitude headwaters, at the peak-perch risk its own note
+     * describes.
+     */
+    private static final double RIVER_THRESHOLD = 30.0;
     /**
      * Source-altitude clip: rivers only exist at/below this block-Y. ROUND-34 LESSON: an ABSOLUTE cap is a
      * blunt instrument -- it truncates rivers running through perfectly good VALLEYS whose floor rises as it
@@ -115,10 +125,10 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
      *  into a gentle slope, never a wall. Nudged 2.2 -> 1.8 -> 1.2: on CARVED land the height-scaled apron held
      *  a wide, dead-flat smooth shelf that stepped down with the channel and read man-made/rectangular (user:
      *  "the feather makes it flat for several blocks out... allow the landscape to be closer to the river when
-     *  its carved the land"). The narrower reach brings natural terrain back close to the water; the ease-out
-     *  {@link #bankRise} profile (steep off the waterline, flush at the top) keeps it a feathered 1-block-stepped
-     *  slope rather than a sheer wall (the steepest near-water grade stays at/under ~1 block per block for banks
-     *  up to ~20 tall). Lower further to hug tighter; raise if tall cuts ever cliff. */
+     *  its carved the land"). The narrower reach brings natural terrain back close to the water; the
+     *  {@link #bankRise} profile (gentle toe-kick off the waterline, flush at the top) keeps it a feathered
+     *  1-block-stepped slope rather than a sheer wall, while its toe-kick stops the wide dead-flat shelf the
+     *  reach used to hold. Lower further to hug tighter; raise if tall cuts ever cliff. */
     private static final double FEATHER_PER_WALL_BLOCK = 1.2;
     /** Superseded by the smoothstep apron profile (rounds over at the hilltop); kept as a reference knob. */
     private static final double BANK_PROFILE_EXP = 1.7;
@@ -724,12 +734,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 }
                 double u = bankReach > 1e-6 ? over / bankReach : 1.0;   // 0 at the waterline, 1 at the apron top
                 double erodeAmp = EROSION_DEPTH * Math.min(1.0, wallHeight / EROSION_FULL_HEIGHT);
-                // bankRise (ease-out: steep off the lip, flush at the top) instead of smoothstep, whose flat toe
-                // laid a wide dead-flat shelf beside the water that stepped down with the channel and read
-                // man-made on carved land. ease-out climbs straight out of the lip so natural terrain comes back
-                // close to the water, then rounds flush into the ground. erosionWindow fades the gouges to 0 at
-                // BOTH ends (clean 1-block lip, flush top) so the cut never ends on a raised erosion ridge that
-                // cliffs to natural ground (the "guard rail with no feather"), while still roughing the mid-face.
+                // bankRise (smoothstep body + a gentle toe-kick) instead of smoothstep alone, whose dead-flat
+                // toe laid a wide flat shelf beside the water that stepped down with the channel and read
+                // man-made on carved land -- and instead of the reverted pure ease-out, whose steep toe lost the
+                // outward taper (flat vertical walls, user). The gentle toe hugs carved terrain close to the
+                // water (tiny lip, no shelf) yet keeps the rounded, flush-topped taper. erosionWindow fades the
+                // gouges to 0 at BOTH ends (clean 1-block lip, flush top) so the cut never ends on a raised
+                // erosion ridge that cliffs to natural ground (the "guard rail with no feather"), while still
+                // roughing the mid-face.
                 int rise = (int) Math.round(bankRise(u) * wallHeight
                         + erodeAmp * erosionNoise(blockX, blockZ) * erosionWindow(u));
                 bedY = waterSurfaceY + Math.max(BANK_LIP_BLOCKS, rise); // 1-block containing lip, then 1-block steps
@@ -741,7 +753,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 // embankment, which reads as the cliff the river "rides" (user: "i need these to blend into
                 // the terrain by showing no stone. taper the land till it meet the ground" -- the wall is the
                 // perched DOWNHILL face, NOT the uphill cut). Instead taper that drop into a gentle grassy
-                // ramp: an ease-out bankRise descent from the containing lip down to the local ground, mirroring the
+                // ramp: a bankRise descent (gentle toe-kick) from the containing lip down to the local ground, mirroring the
                 // uphill apron. The ramp surface stays ABOVE the real ground (a graded fill), so the carve
                 // leaves it (can only remove) and the foundation pass skins it the biome surface + supports
                 // it solid -- a grassy hillside, not a stone wall. Returned as a DRY column (the reported
@@ -759,7 +771,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 }
                 double u = talusReach > 1e-6 ? over / talusReach : 1.0;  // 0 at the lip, 1 where it meets ground
                 double erodeAmp = EROSION_DEPTH * Math.min(1.0, dropHeight / EROSION_FULL_HEIGHT);
-                // Mirror the uphill bank: ease-out bankRise descent (drops off the lip, flush at the toe) +
+                // Mirror the uphill bank: bankRise descent (gentle off the lip, flush at the toe) +
                 // erosionWindow (gouges fade to 0 at the lip and where it meets ground) so the downhill fill
                 // ramp hugs the channel and dies flush into the natural ground, no flat berm or eroded toe step.
                 int descent = (int) Math.round(bankRise(u) * dropHeight
@@ -1027,19 +1039,33 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         return u * u * (3.0 - 2.0 * u);
     }
 
+    /** Toe-kick strength of {@link #bankRise}: the bank profile's SLOPE right at the waterline lip (u=0).
+     *  0 == pure smoothstep (a dead-flat toe -> the wide flat shelf on carved land); ~2 == the reverted 48/n
+     *  ease-out (a steep, near-vertical toe -> banks that "lost their taper outwards", user). This small
+     *  positive kick is the middle ground: the bank eases OUT of the lip on a gentle grade (keeps the outward
+     *  taper) yet climbs off the 1-block lip fast enough that no wide flat shelf forms beside a carved channel.
+     *  Raise toward 1.5 to pull carved terrain tighter to the water (steeper toe, smaller shelf); lower toward
+     *  0.3 for an even gentler taper (closer to the old smoothstep, but the carved shelf creeps back). */
+    private static final double BANK_TOE_KICK = 0.75;
+
     /**
-     * Bank/talus rise profile in [0,1] -- ease-out quadratic {@code 2u - u^2}. Unlike {@link #smoothstep01}
-     * (flat at BOTH ends), this rises STEEPLY off the waterline lip (slope 2 at u=0) and rounds flush into the
-     * natural ground at the far end (slope 0 at u=1). The steep toe is the point: smoothstep's flat toe laid a
-     * wide dead-flat shelf beside the water that stepped down with the channel and read man-made/rectangular on
-     * carved land (user). ease-out keeps the terrain close to the water while still meeting the ground flush.
-     * Paired with the tightened reach ({@link #FEATHER_PER_WALL_BLOCK}=1.2) the steepest near-water grade stays
-     * at/under ~1 block per block for banks up to ~20 tall, so it still feathers in clean 1-block steps.
+     * Bank/talus rise profile in [0,1]: a smoothstep S-curve body PLUS a small linear toe-kick. It leaves the
+     * waterline lip on a GENTLE outward grade (slope {@link #BANK_TOE_KICK} at u=0 -- not smoothstep's dead-flat
+     * 0, not the reverted ease-out's steep 2) and still rounds FLUSH into the natural ground at the far end
+     * (slope 0 at u=1). Why the blend: smoothstep's flat toe laid a wide dead-flat shelf beside a carved channel
+     * that read man-made (the 47/n "red circle" strip); the 48/n pure ease-out killed the shelf but rose so
+     * steeply off the lip that banks lost their outward taper and read as flat vertical walls (user). The
+     * toe-kick decouples the two: a gentle-but-nonzero toe hugs carved terrain close to the water (tiny ~1-block
+     * lip, no shelf) while the smoothstep body keeps the gentle, flush-topped taper the user liked. The sum is
+     * monotonic and stays within [0,1] (the kick {@code u(1-u)^2} is 0 at both ends and peaks ~0.15), so the
+     * bank never overshoots the natural ground. Paired with the reach knob {@link #FEATHER_PER_WALL_BLOCK}.
      */
     private static double bankRise(double u) {
         if (u <= 0.0) return 0.0;
         if (u >= 1.0) return 1.0;
-        return u * (2.0 - u);
+        double smooth = u * u * (3.0 - 2.0 * u);                // S-curve body: gentle taper, flush (slope 0) at the top
+        double toe = BANK_TOE_KICK * u * (1.0 - u) * (1.0 - u); // small slope off the lip -> no wide flat shelf
+        return smooth + toe;
     }
 
     /**
