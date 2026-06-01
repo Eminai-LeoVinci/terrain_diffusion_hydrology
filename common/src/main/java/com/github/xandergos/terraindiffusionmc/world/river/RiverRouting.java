@@ -180,17 +180,28 @@ public final class RiverRouting {
     /** Lazy-cache "not yet computed" sentinel (distinct from {@link #UNKNOWN_FLOOR_Y}). */
     private static final int FLOOR_NOT_COMPUTED = Integer.MIN_VALUE;
     /**
-     * Provider-injected GLOBAL drainage tier (continental, world-anchored): per absolute-coarse-cell
-     * queries for the true distance-to-sea and the true upstream catchment, so a river whose sea (or whose
-     * full catchment) falls OUTSIDE this region's window still ramps to the real coast and stays detected
-     * across a region seam, instead of perching/ending inland. Indices are ABSOLUTE coarse cells:
-     * {@code absCellX} = column (X) = cj, {@code absCellZ} = row (Z) = ci. Null until
-     * {@link #setGlobalDrainageSampler} is called -> then behaviour is exactly today's.
+     * Provider-injected GLOBAL drainage tier (continental, world-anchored): per absolute-coarse-cell queries
+     * derived from the cheap synthetic elevation field over a WIDE window. Used to supply a true distance-to-sea
+     * for a river whose sea falls OUTSIDE this region's ~72-cell window, so its mouth ramps to the real coast
+     * instead of perching/ending inland. Indices are ABSOLUTE coarse cells: {@code absCellX} = column (X) = cj,
+     * {@code absCellZ} = row (Z) = ci. Null until {@link #setGlobalDrainageSampler} is called -> then behaviour
+     * is exactly today's.
+     *
+     * <p><b>Detection is purely per-region (local {@code accum[]}).</b> A prior revision also maxed the local
+     * accumulation with the {@code accumulation} query to keep a trunk detected across a seam, but the synthetic
+     * tier's drainage TOPOLOGY does not line up with the locally-routed {@code down[]} channels: it lit scattered
+     * cells along the synthetic trunks (which fragment into short stubs when drawn along the local network)
+     * without continuing the real river to the coast. That coupling was reverted; only the smooth scalar
+     * {@code oceanDistanceBlocks} (the mouth-ramp datum, see {@code mergedOceanDist}) is wired in.</p>
      */
     public interface GlobalDrainageSampler {
         /** Flow-distance to the sea in blocks at an absolute coarse cell, or {@code <0} if no sea found globally. */
         double oceanDistanceBlocks(int absCellX, int absCellZ);
-        /** True (continental) drainage accumulation in cells at an absolute coarse cell. */
+        /**
+         * True (continental) drainage accumulation in cells at an absolute coarse cell. <b>Currently unused by the
+         * router</b> -- the detection coupling was reverted (see the interface note); kept for the offline
+         * self-test and a possible future topology-consistent use.
+         */
         double accumulation(int absCellX, int absCellZ);
     }
     /**
@@ -242,8 +253,9 @@ public final class RiverRouting {
 
     /** Injected fine-ground sampler (null until set by the provider); see {@link FineFloorSampler}. */
     private volatile FineFloorSampler fineFloorSampler;
-    /** Injected global drainage tier (null until set); see {@link GlobalDrainageSampler}. Null => the
-     *  per-region distToOcean / accum are used unchanged (exactly today's behaviour). */
+    /** Injected global drainage tier (null until set); see {@link GlobalDrainageSampler}. When present it
+     *  feeds ONLY {@link #mergedOceanDist} (the mouth ramp); river DETECTION/width always use the per-region
+     *  {@code accum[]}. Null => the per-region distToOcean is used unchanged (exactly today's behaviour). */
     private volatile GlobalDrainageSampler globalDrainage;
     /** Lazy per-node raw fine floor (block Y), {@link #FLOOR_NOT_COMPUTED} until probed. Benign data race:
      *  a recompute yields the identical deterministic value and the heightmap fetch is itself cached/deduped. */
@@ -262,9 +274,6 @@ public final class RiverRouting {
      *  in-window, else (in-window flow-distance to the pour cell) + the global tier's distance there.
      *  {@code NaN} = not yet computed; otherwise {@code >=0} known or {@code <0} unknown. Benign data race. */
     private final float[] mergedOceanDist;
-    /** Lazy cached global (continental) accumulation per cell from the tier; {@code NaN} = not yet computed.
-     *  Benign data race: a recompute yields the identical deterministic value. */
-    private final float[] globalAccumCache;
 
     /**
      * @param elevation     row-major elevation grid in metres ({@code rows*cols} entries)
@@ -332,13 +341,11 @@ public final class RiverRouting {
         this.nodeShiftCenti = new int[rows * cols];
         this.edgeMidShiftCenti = new int[rows * cols * EDGE_INTERIOR_STATIONS];
         this.mergedOceanDist = new float[rows * cols];
-        this.globalAccumCache = new float[rows * cols];
         java.util.Arrays.fill(this.rawFloorY, FLOOR_NOT_COMPUTED);
         java.util.Arrays.fill(this.monoFloorY, FLOOR_NOT_COMPUTED);
         java.util.Arrays.fill(this.nodeShiftCenti, SHIFT_NOT_COMPUTED);
         java.util.Arrays.fill(this.edgeMidShiftCenti, EDGE_MID_NOT_COMPUTED);
         java.util.Arrays.fill(this.mergedOceanDist, Float.NaN);
-        java.util.Arrays.fill(this.globalAccumCache, Float.NaN);
         fillDepressions();
         computeCostRouting();
         computeAccumulation();
@@ -676,7 +683,7 @@ public final class RiverRouting {
      * full upstream drainage -> realistic width. A pure elevation threshold -> deterministic + seam-safe.</p>
      */
     private boolean rawRiverCell(int i) {
-        return down[i] >= 0 && effectiveAccum(i) >= riverThreshold
+        return down[i] >= 0 && accum[i] >= riverThreshold
                 && elevation[i] > seaLevelMeters
                 && elevation[i] <= maxSourceElevationMeters;
     }
@@ -694,29 +701,6 @@ public final class RiverRouting {
     private int absCellCol(int i) { return originX / cellSize + (i % cols); }
     /** Absolute coarse-cell row (Z) of local cell {@code i} -- region/halo-invariant (as {@link #jitter}). */
     private int absCellRow(int i) { return originZ / cellSize + (i / cols); }
-
-    /**
-     * Accumulation used for river DETECTION and the reported flow strength: the per-region {@code accum[i]}
-     * raised to the global tier's true continental catchment when a tier is injected. Near a region seam the
-     * window undercounts a long river's drainage; maxing with the global value keeps the trunk above
-     * {@code riverThreshold} (so it continues across the seam toward the coast) and at its true width.
-     *
-     * <p><b>CRITICAL:</b> this feeds the threshold test and the reported {@code flowStrength} ONLY -- it is
-     * never written into {@code accum[]}, whose strictly-increasing order {@link #computeAccumulation()} and
-     * {@link #computeMinLengthPrune()} rely on. The prune runs in the constructor while the sampler is still
-     * null (sees the local accum), so raising accum afterwards can only revive seam-faded below-threshold
-     * cells -- never the short networks the prune removed.</p>
-     */
-    private double effectiveAccum(int i) {
-        GlobalDrainageSampler g = globalDrainage;
-        if (g == null) return accum[i];
-        float cached = globalAccumCache[i];
-        if (Float.isNaN(cached)) {
-            cached = (float) g.accumulation(absCellCol(i), absCellRow(i));
-            globalAccumCache[i] = cached; // benign race: identical deterministic value
-        }
-        return Math.max(accum[i], cached);
-    }
 
     /**
      * Distance-to-sea in blocks for cell {@code i}, MERGED with the global tier. If the per-region routing
@@ -969,7 +953,7 @@ public final class RiverRouting {
                 double dist = proj[0];
                 double t = proj[1];
 
-                double flow = effectiveAccum(i);
+                double flow = accum[i];
                 double halfWidth = halfWidthFor(flow);
                 if (dist < best.distanceBlocks) {
                     double topo = lerp(elevation[i], elevation[d], t);

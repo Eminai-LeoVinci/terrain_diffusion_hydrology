@@ -98,10 +98,13 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final int MIN_RIVER_LENGTH_CELLS = 3;
     /**
      * Master switch for the GLOBAL drainage tier ({@link GlobalDrainageProvider}). When on, each region's
-     * {@link RiverRouting} is given a continental ocean-distance + catchment sampler so a river whose sea (or
-     * whose full catchment) lies beyond its ~72-cell window still ramps to the real coast and stays detected
-     * across a region seam (fixes "rivers end just shy of the ocean"). The tier is cheap (synthetic elevation
-     * field, no ML inference) and deterministic; set false to A/B against the pure per-region behaviour.
+     * {@link RiverRouting} is given a continental ocean-distance sampler so a river whose sea lies beyond its
+     * ~72-cell window still ramps its mouth to the real coast instead of perching/ending inland (the dominant
+     * "rivers end just shy of the ocean" case). River DETECTION stays purely per-region: the tier's catchment
+     * query is NOT wired into the threshold (an earlier attempt was reverted -- the synthetic drainage topology
+     * doesn't match the locally-routed channels, so it spawned short stubs; see {@code GlobalDrainageSampler}).
+     * The tier is cheap (synthetic elevation field, no ML inference) and deterministic; set false to A/B against
+     * the pure per-region behaviour.
      */
     private static final boolean GLOBAL_ROUTING_ENABLED = true;
     /**
