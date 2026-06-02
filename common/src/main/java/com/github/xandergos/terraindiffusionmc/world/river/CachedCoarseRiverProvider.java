@@ -292,6 +292,16 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final double CAVE_DOME_RADIUS_BLOCKS = 34.0;
     /** Gentle rise (blocks per block) of the dry shore beyond the pool rim, climbing toward the chamber wall. */
     private static final double CAVE_SHORE_SLOPE = 0.5;
+    /** Half-width (blocks) of the OUTFLOW SPILLWAY breach cut through the lake rim toward the source's downstream
+     *  node, so the lake drains into the cave channel instead of sitting as a sealed bowl. A column whose
+     *  perpendicular distance to the outflow centreline is within this band is carved as part of the breach. */
+    private static final double CAVE_SPILLWAY_HALF_WIDTH = 5.0;
+    /** Water depth (blocks below the lake surface) of the spillway groove; kept wet end-to-end so the breach
+     *  carries water continuously from the lake out to where the channel carve takes over downstream. */
+    private static final int CAVE_SPILLWAY_DEPTH_BLOCKS = 3;
+    /** Minimum air clearance (blocks) kept above the spillway water where it stays roofed; if the terrain is too
+     *  thin to fit this under the surface, the breach opens to the sky as a short outflow canyon instead. */
+    private static final int CAVE_SPILLWAY_HEADROOM_BLOCKS = 6;
     /**
      * Blocks of (smoothed fine) rock that must loom above the river's water surface before the river
      * bores a CAVE through it rather than the carve open-cutting a canyon up to the surface. A large
@@ -934,6 +944,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             return null;
         }
         int fineSurfaceY = fineStats.gradeY;
+        int maxCeilY = fineSurfaceY - CEIL_MIN_ROOF;
+
+        // OUTFLOW SPILLWAY: this column lies on the breach iff it is within a narrow band of the source's outflow
+        // centreline (the same spline edge source->down[source] the channel carve uses). The breach cuts a wet
+        // groove through the rim so the lake DRAINS into the downstream channel instead of sitting as a sealed
+        // bowl (user: "the lake needs an opening for the river to flow"). Off the breach the chamber stays domed
+        // and walled exactly as before -- only the downstream outflow side is notched open.
+        boolean spillway = src.outflowPerpBlocks <= CAVE_SPILLWAY_HALF_WIDTH;
 
         // FLOOR: a parabolic water bowl within the lake radius (deepest at the centre, rising to the waterline
         // at the pool rim), then a gentle dry shore climbing beyond it toward the chamber wall.
@@ -955,15 +973,38 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             wet = false;
         }
 
+        // Carve the spillway groove: keep the DEEPER of the bowl floor vs the breach floor, so mid-lake stays a
+        // deep pool while the rising rim/shore is cut back down to a wet channel at the lake level. Always wet.
+        if (spillway) {
+            int spillFloorY = lakeSurfaceY - CAVE_SPILLWAY_DEPTH_BLOCKS;
+            if (spillFloorY < floorY) {
+                floorY = spillFloorY;
+            }
+            wet = true;
+        }
+
         // DOME: a half-ellipsoid roof, tallest at the centre, easing to the waterline by the dome radius and
         // bumped per column like the bore ceiling; clamped to keep >= CEIL_MIN_ROOF rock above it (no skylight).
         double domeFrac = CAVE_DOME_RADIUS_BLOCKS > 1e-6 ? d / CAVE_DOME_RADIUS_BLOCKS : 1.0;
         double domeProfile = Math.sqrt(Math.max(0.0, 1.0 - domeFrac * domeFrac));
         int ceilY = lakeSurfaceY + (int) Math.round(CAVE_DOME_CLEARANCE_BLOCKS * domeProfile)
                 + ceilingBump(blockX, blockZ);
-        int maxCeilY = fineSurfaceY - CEIL_MIN_ROOF;
         if (ceilY > maxCeilY) {
             ceilY = maxCeilY;
+        }
+
+        if (spillway) {
+            // Keep the breach OPEN end-to-end -- never re-seal it with rock at the rim. Roof it like a tunnel
+            // where the terrain is thick enough; where it is too thin, open it to the sky as a short outflow
+            // canyon. Either way it carries the lake's water out, so the lake and the channel stay connected.
+            int spillCeilY = Math.max(ceilY, lakeSurfaceY + CAVE_SPILLWAY_HEADROOM_BLOCKS);
+            if (spillCeilY > maxCeilY) {
+                spillCeilY = maxCeilY;
+            }
+            if (spillCeilY - floorY < CEIL_MIN_HEADROOM) {
+                return new RiverColumn(lakeSurfaceY, floorY, RiverColumn.OPEN_SKY, true, true);
+            }
+            return new RiverColumn(lakeSurfaceY, floorY, spillCeilY, true, true);
         }
 
         // Where the dome has descended onto the rising floor (the chamber rim/wall), there is no chamber here

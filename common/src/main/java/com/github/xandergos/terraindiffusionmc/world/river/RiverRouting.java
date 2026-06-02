@@ -1049,9 +1049,15 @@ public final class RiverRouting {
         public final double distanceBlocks;
         /** The source lake's still-water surface, in metres (= the source cell's gradient water = surface - roof). */
         public final double lakeSurfaceMeters;
-        public CaveSource(double distanceBlocks, double lakeSurfaceMeters) {
+        /** Perpendicular distance (blocks) from the queried column to the source's OUTFLOW centreline -- the SAME
+         *  spline edge source->down[source] the channel carve ({@link #sampleCaveColumn}) projects onto. A large
+         *  value when the source has no drawable downstream edge. The cavity carve breaches the lake rim into a
+         *  draining spillway within a narrow band of this centreline, so the lake connects to its channel. */
+        public final double outflowPerpBlocks;
+        public CaveSource(double distanceBlocks, double lakeSurfaceMeters, double outflowPerpBlocks) {
             this.distanceBlocks = distanceBlocks;
             this.lakeSurfaceMeters = lakeSurfaceMeters;
+            this.outflowPerpBlocks = outflowPerpBlocks;
         }
     }
 
@@ -1071,7 +1077,7 @@ public final class RiverRouting {
         int cc = (int) Math.floor((worldX - originX) / (double) cellSize);
         int cr = (int) Math.floor((worldZ - originZ) / (double) cellSize);
         double bestDist = maxRadiusBlocks;
-        double bestWater = Double.NaN;
+        int bestSrc = -1;
         double[] out = new double[2];
         for (int r = cr - 2; r <= cr + 2; r++) {
             for (int c = cc - 2; c <= cc + 2; c++) {
@@ -1088,14 +1094,26 @@ public final class RiverRouting {
                 double dist = Math.sqrt(dx * dx + dz * dz);
                 if (dist < bestDist) {
                     bestDist = dist;
-                    bestWater = caves.waterMeters(i);
+                    bestSrc = i;
                 }
             }
         }
+        if (bestSrc < 0) {
+            return null;
+        }
+        double bestWater = caves.waterMeters(bestSrc);
         if (Double.isNaN(bestWater)) {
             return null;
         }
-        return new CaveSource(bestDist, bestWater);
+        // Perpendicular distance to the source's OUTFLOW centreline -- the SAME spline edge source->down[source]
+        // the channel carve projects onto -- so the rim breach lands exactly on the channel it drains into. A
+        // large value when the source has no drawable downstream edge (no breach => the bowl stays sealed).
+        double outflowPerp = Double.MAX_VALUE;
+        int dn = down[bestSrc];
+        if (dn >= 0 && caves.isPathCell(dn)) {
+            outflowPerp = projectToSplineEdge(worldX, worldZ, bestSrc, dn)[0];
+        }
+        return new CaveSource(bestDist, bestWater, outflowPerp);
     }
 
     /** @return {distance, t} where t in [0,1] is the projection parameter along segment a->b. */
