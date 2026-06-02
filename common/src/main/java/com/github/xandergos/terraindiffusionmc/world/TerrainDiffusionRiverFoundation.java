@@ -10,6 +10,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.ChunkAccess;
 
 /**
@@ -43,6 +44,10 @@ public final class TerrainDiffusionRiverFoundation {
     private static final int VOID_TRIGGER_DEPTH = 3;
     /** Cap on how far a support embankment is filled down toward a cavity floor, in blocks. */
     private static final int PILLAR_MAX_DROP = 40;
+    /** Fraction of lush-cavity ceiling columns that carry a hanging glow-berry vine (sparse -> lit, not a curtain). */
+    private static final double GLOWBERRY_CHANCE = 0.16;
+    /** Max length (blocks) of a hanging glow-berry cave vine. */
+    private static final int GLOWBERRY_MAX_LEN = 6;
 
     // Column kinds (which band material to lay).
     private static final int BAND_BED = 0;       // underwater riverbed substrate
@@ -113,7 +118,7 @@ public final class TerrainDiffusionRiverFoundation {
 
                 paintBand(chunk, mutable, x, z, bedTop, minY, kind, biome, cave, lush);
                 support(chunk, mutable, x, z, bedTop - SUBSTRATE_DEPTH, minY, fillCave);
-                // Lush source-cavity shore: scatter greenery (and a faint placeholder light) on the dry top.
+                // Lush source-cavity shore: scatter greenery on the dry top (light now comes from the ceiling).
                 if (lush && !wet) {
                     int aboveY = bedTop + 1;
                     if (aboveY > minY && aboveY <= maxY) {
@@ -125,6 +130,11 @@ public final class TerrainDiffusionRiverFoundation {
                             }
                         }
                     }
+                }
+                // Lush cavity ceiling: hang glow-berry cave vines from the rock dome so the chamber is lit from
+                // above (replaces the old floor glowstone). Only in roofed lush caves (the domed source lake).
+                if (lush && cave) {
+                    hangGlowBerries(chunk, mutable, x, z, rc.ceilY, rc.waterSurfaceY, minY, maxY);
                 }
             }
         }
@@ -293,14 +303,61 @@ public final class TerrainDiffusionRiverFoundation {
         return Blocks.COARSE_DIRT.defaultBlockState();
     }
 
-    /** Sparse greenery / faint placeholder light placed on a dry lush shore top (null = leave it bare moss). */
+    /** Sparse greenery placed on a dry lush shore top (null = leave it bare moss). Light now comes from the
+     *  glow-berry cave vines hung from the cavity ceiling -- see {@link #hangGlowBerries}. */
     private static BlockState lushPlant(int x, int z) {
         double r = noise(x, z, 0x3C3C_00);
-        if (r < 0.04) return Blocks.GLOWSTONE.defaultBlockState();        // sparse ambient light (placeholder)
         if (r < 0.11) return Blocks.FLOWERING_AZALEA.defaultBlockState();
         if (r < 0.24) return Blocks.AZALEA.defaultBlockState();
         if (r < 0.46) return Blocks.MOSS_CARPET.defaultBlockState();
         return null; // bare moss
+    }
+
+    /**
+     * Hang glow-berry cave vines from a lush cavity's rock ceiling so the chamber is lit from ABOVE (replacing
+     * the old floor glowstone). Finds the roof underside (the first air block beneath the rock roof, scanning
+     * from inside the roof at {@code ceilY}) and, sparsely, drapes a short vine: body segments
+     * ({@code cave_vines_plant}) down to a growing tip ({@code cave_vines}), all bearing BERRIES (which emit
+     * light 14). Never overwrites fluid or rock and stays above the water surface.
+     */
+    private static void hangGlowBerries(ChunkAccess chunk, BlockPos.MutableBlockPos mutable,
+                                        int x, int z, int ceilY, int waterSurfaceY, int minY, int maxY) {
+        if (noise(x, z, 0x6B5717) >= GLOWBERRY_CHANCE) {
+            return; // sparse: only some ceiling columns carry a vine
+        }
+        // Roof underside = the first AIR block beneath solid rock, scanning down from just inside the roof.
+        int top = Math.min(ceilY + 2, maxY);
+        int floorLimit = Math.max(minY, waterSurfaceY + 2);
+        int anchorY = Integer.MIN_VALUE;
+        boolean sawSolid = false;
+        for (int y = top; y >= floorLimit; y--) {
+            mutable.set(x, y, z);
+            BlockState st = chunk.getBlockState(mutable);
+            if (isSolidGround(st)) {
+                sawSolid = true;
+            } else if (sawSolid) {
+                if (st.isAir()) {
+                    anchorY = y; // first air under the roof: hang from here
+                }
+                break; // first non-rock under the roof (air -> anchor, fluid -> skip)
+            }
+        }
+        if (anchorY == Integer.MIN_VALUE) {
+            return;
+        }
+        int len = 1 + (int) (noise(x, z, 0x6B5718) * GLOWBERRY_MAX_LEN);
+        int hung = 0;
+        for (int y = anchorY; y >= floorLimit && hung < len; y--) {
+            mutable.set(x, y, z);
+            if (!chunk.getBlockState(mutable).isAir()) {
+                break; // ran into water / rock / another feature
+            }
+            boolean tip = (hung == len - 1) || (y - 1 < floorLimit);
+            BlockState vine = (tip ? Blocks.CAVE_VINES : Blocks.CAVE_VINES_PLANT).defaultBlockState()
+                    .setValue(BlockStateProperties.BERRIES, true);
+            chunk.setBlockState(mutable, vine, 0);
+            hung++;
+        }
     }
 
     /** Block used to backfill a support embankment beneath the band; blends with cave rock when boring. */

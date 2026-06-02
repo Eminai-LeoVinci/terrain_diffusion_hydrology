@@ -51,11 +51,15 @@ public final class RiverRouting {
          *  no fine data). The provider seats the water surface on this so it follows the ground without
          *  terracing across the width or rising downstream. */
         public final int fineFloorY;
+        /** True iff this is a CAVE column in the EMERGENT (open surface) final stretch of its path -- the
+         *  provider carves it open like a surface river instead of boring a roof. Always false for surface
+         *  samples and for buried cave columns. */
+        public final boolean caveEmergent;
 
         Sample(boolean inChannel, double waterSurfaceMeters, double bedMeters,
                double distanceBlocks, double halfWidthBlocks, double flowStrength,
                double oceanDistanceBlocks, double nearestX, double nearestZ,
-               double tangentX, double tangentZ, int fineFloorY) {
+               double tangentX, double tangentZ, int fineFloorY, boolean caveEmergent) {
             this.inChannel = inChannel;
             this.waterSurfaceMeters = waterSurfaceMeters;
             this.bedMeters = bedMeters;
@@ -68,9 +72,10 @@ public final class RiverRouting {
             this.tangentX = tangentX;
             this.tangentZ = tangentZ;
             this.fineFloorY = fineFloorY;
+            this.caveEmergent = caveEmergent;
         }
 
-        static final Sample NONE = new Sample(false, 0, 0, Double.MAX_VALUE, 0, 0, -1, 0, 0, 0, 0, UNKNOWN_FLOOR_Y);
+        static final Sample NONE = new Sample(false, 0, 0, Double.MAX_VALUE, 0, 0, -1, 0, 0, 0, 0, UNKNOWN_FLOOR_Y, false);
     }
 
     // 8-neighbour offsets (E, NE, N, NW, W, SW, S, SE).
@@ -760,10 +765,11 @@ public final class RiverRouting {
      */
     public void setupCaveRivers(double minSourceElevationMeters, double sourceRoofMeters,
                                 double gradientMetersPerBlock, double minDropMeters,
-                                double flatSlopeMetersPerBlock) {
+                                double flatSlopeMetersPerBlock, double endMaxElevationMeters,
+                                int plainsRunCells, double emergenceFraction) {
         this.caveRivers = new CaveRiverRouting(elevation, down, rows, cols, cellSize, originX, originZ, seed,
                 minSourceElevationMeters, sourceRoofMeters, gradientMetersPerBlock, minDropMeters,
-                flatSlopeMetersPerBlock);
+                flatSlopeMetersPerBlock, endMaxElevationMeters, plainsRunCells, emergenceFraction);
     }
 
     /** Lazy, cached raw fine floor (block Y) at node n's base world position; UNKNOWN if no sampler/data. */
@@ -987,7 +993,7 @@ public final class RiverRouting {
                             ? UNKNOWN_FLOOR_Y
                             : (int) Math.round(lerp(fi, fd, t));
                     best = new Sample(dist <= halfWidth, water, bed, dist, halfWidth, flow, oceanDist,
-                            proj[2], proj[3], proj[4], proj[5], floorY);
+                            proj[2], proj[3], proj[4], proj[5], floorY, false); // surface river: never "emergent"
                 }
             }
         }
@@ -1036,7 +1042,8 @@ public final class RiverRouting {
                     best = new Sample(dist <= halfWidth, water, bed, dist, halfWidth, flow,
                             -1.0,                      // inland: no ocean ramp / mouth flare
                             proj[2], proj[3], proj[4], proj[5],
-                            UNKNOWN_FLOOR_Y);          // do NOT seat cave water on the valley floor
+                            UNKNOWN_FLOOR_Y,           // do NOT seat cave water on the valley floor
+                            caves.isEmergent(i));      // open surface run near the end -> carve open, not bored
                 }
             }
         }
@@ -1114,6 +1121,63 @@ public final class RiverRouting {
             outflowPerp = projectToSplineEdge(worldX, worldZ, bestSrc, dn)[0];
         }
         return new CaveSource(bestDist, bestWater, outflowPerp);
+    }
+
+    /** Result of {@link #sampleCaveEnd}: the nearest cave END-LAKE centre's distance + its still-water level. */
+    public static final class CaveEnd {
+        /** Horizontal distance (blocks) from the queried column to the end-lake centre (the displaced end node). */
+        public final double distanceBlocks;
+        /** The end lake's still-water surface, in metres (the path's gradient water at the end cell). */
+        public final double lakeSurfaceMeters;
+        public CaveEnd(double distanceBlocks, double lakeSurfaceMeters) {
+            this.distanceBlocks = distanceBlocks;
+            this.lakeSurfaceMeters = lakeSurfaceMeters;
+        }
+    }
+
+    /**
+     * Nearest cave END-LAKE (the open plains lake a cave river spills into) whose centre lies within
+     * {@code maxRadiusBlocks} of this column, for the {@code carveEndLake} pass -- or {@code null} if none. The
+     * centre is the DISPLACED end node, matching the channel that flows into it. Scans the same +/-2 cell window
+     * as {@link #sampleCaveColumn}. Returns {@code null} when cave rivers are not set up for this region.
+     */
+    public CaveEnd sampleCaveEnd(double worldX, double worldZ, double maxRadiusBlocks) {
+        CaveRiverRouting caves = caveRivers;
+        if (caves == null) {
+            return null;
+        }
+        int cc = (int) Math.floor((worldX - originX) / (double) cellSize);
+        int cr = (int) Math.floor((worldZ - originZ) / (double) cellSize);
+        double bestDist = maxRadiusBlocks;
+        int bestEnd = -1;
+        double[] out = new double[2];
+        for (int r = cr - 2; r <= cr + 2; r++) {
+            for (int c = cc - 2; c <= cc + 2; c++) {
+                if (!inBounds(r, c)) {
+                    continue;
+                }
+                int i = idx(r, c);
+                if (!caves.isEndLake(i)) {
+                    continue;
+                }
+                dispNode(i, out); // displaced (meandered) end-node world position -- matches the channel terminus
+                double dx = worldX - out[0];
+                double dz = worldZ - out[1];
+                double dist = Math.sqrt(dx * dx + dz * dz);
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    bestEnd = i;
+                }
+            }
+        }
+        if (bestEnd < 0) {
+            return null;
+        }
+        double water = caves.waterMeters(bestEnd);
+        if (Double.isNaN(water)) {
+            return null;
+        }
+        return new CaveEnd(bestDist, water);
     }
 
     /** @return {distance, t} where t in [0,1] is the projection parameter along segment a->b. */

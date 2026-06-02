@@ -271,14 +271,36 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final int CAVE_SOURCE_MIN_BLOCK_Y = 150;
     /** Blocks the source cavity-lake surface sits below the mountain surface (> {@link #TUNNEL_ROOF_THRESHOLD}
      *  so the spring starts ROOFED/bored, not open). */
-    private static final int CAVE_SOURCE_ROOF_BLOCKS = 28;
+    private static final int CAVE_SOURCE_ROOF_BLOCKS = 44;
     /** Gentle water-surface descent of a cave river, in blocks of drop per block of flow. Lower = it stays
      *  buried longer under high terrain; higher = it dives steeper (daylights / ends sooner). */
-    private static final double CAVE_GRADIENT_BLOCKS_PER_BLOCK = 0.03;
+    private static final double CAVE_GRADIENT_BLOCKS_PER_BLOCK = 0.025;
     /** A cave river may not end until the land has dropped at least this many blocks below its source. */
     private static final int CAVE_MIN_DROP_BLOCKS = 30;
     /** Local terrain slope (blocks/block) at/under which the land reads as a flat basin -- the end lake. */
     private static final double CAVE_FLAT_SLOPE_BLOCKS_PER_BLOCK = 0.06;
+    /** A cave river may end only once it descends to/below this block-Y -- the "close to sea level" plains gate.
+     *  It keeps boring under hills, past mid-mountain benches, until the land here is genuinely low AND flat. */
+    private static final int CAVE_END_MAX_BLOCK_Y = 80;
+    /** Cells of contiguous plains scanned past the first low+flat cell to centre the end lake on the basin floor
+     *  (so it sits inside the plain, not on its rim). */
+    private static final int CAVE_END_PLAINS_RUN_CELLS = 4;
+    /** Final fraction of each cave river's flow distance carved OPEN on the surface (it daylights and runs to
+     *  the end lake); the earlier ~65-75% stays buried + roofed, so a cave never daylights on a mountainside. */
+    private static final double CAVE_EMERGENCE_FRACTION = 0.30;
+    /** Rock kept above a BURIED cave's water (= CEIL_MIN_ROOF + CEIL_MIN_HEADROOM): the water is clamped this
+     *  far under the smoothed fine surface so a roof always fits and the channel never open-cuts mid-route. */
+    private static final int CAVE_BURIED_MIN_ROOF_BLOCKS = 6;
+
+    // --- Cave END LAKE: the open, plains-floor lake a cave river spills into (mirror of the source cavity, open) ---
+    /** Radius (blocks) of the end lake's water pool (~2x = the lake width); a parabolic bowl within it. */
+    private static final double CAVE_END_LAKE_RADIUS_BLOCKS = 27.0;
+    /** Water depth (blocks) at the end-lake centre; the bowl shallows parabolically to 0 at the pool rim. */
+    private static final int CAVE_END_LAKE_DEPTH_BLOCKS = 7;
+    /** Gentle rise (blocks per block) of the dry shore beyond the end-lake pool rim, feathering up to the plain. */
+    private static final double CAVE_END_LAKE_SHORE_SLOPE = 0.4;
+    /** Footprint radius (blocks) for finding the nearest end lake: the pool radius plus its shore reach. */
+    private static final double CAVE_END_LAKE_FOOTPRINT_RADIUS = 48.0;
 
     // --- Cave SOURCE CAVITY: the domed, submerged STARTING LAKE at each spring ("Large hall" preset) ---
     /** Radius (blocks) of the source lake's water pool. Within it the floor is a bowl; beyond it a dry shore. */
@@ -460,6 +482,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private final double caveGradientMetersPerBlock;
     private final double caveMinDropMeters;
     private final double caveFlatSlopeMetersPerBlock;
+    private final double caveEndMaxElevationMeters;
     /** Continental drainage tier feeding every region's {@link RiverRouting} a global ocean-distance +
      *  catchment; null when {@link #GLOBAL_ROUTING_ENABLED} is false. */
     private final GlobalDrainageProvider globalDrainage;
@@ -508,6 +531,7 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         this.caveGradientMetersPerBlock = CAVE_GRADIENT_BLOCKS_PER_BLOCK * resolution;
         this.caveMinDropMeters = CAVE_MIN_DROP_BLOCKS * resolution;
         this.caveFlatSlopeMetersPerBlock = CAVE_FLAT_SLOPE_BLOCKS_PER_BLOCK * resolution;
+        this.caveEndMaxElevationMeters = (CAVE_END_MAX_BLOCK_Y - seaLevelY) * resolution;
         this.globalDrainage = GLOBAL_ROUTING_ENABLED ? new GlobalDrainageProvider(seed, this.scale) : null;
     }
 
@@ -557,6 +581,19 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             }
         }
 
+        // CAVE END LAKE next: the open plains lake a cave river spills into. Like the source cavity it OWNS its
+        // footprint (carved open to the sky, biome-skinned). Outside the pool + shore the carve returns null, so
+        // the column falls through to the emergent open channel that feeds the lake.
+        if (CAVE_RIVERS_ENABLED) {
+            RiverRouting.CaveEnd cavEnd = routing.sampleCaveEnd(blockX, blockZ, CAVE_END_LAKE_FOOTPRINT_RADIUS);
+            if (cavEnd != null) {
+                RiverColumn lake = carveEndLake(blockX, blockZ, cavEnd);
+                if (lake != null) {
+                    return lake;
+                }
+            }
+        }
+
         // CAVE rivers first: a sparse high-mountain spring network with a GRADIENT water surface. If this
         // column lies within a cave channel's footprint, use that sample (isCave) -- the surface-only steps
         // below (ocean ramp, valley-floor seat, gulf stop, sea-level floor) are skipped and the bore branch
@@ -580,6 +617,10 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         if (halfWidth <= 1e-6) {
             return null;
         }
+        // A cave column is BURIED (always roof it, never open-cut) for the first ~65-75% of its path, and
+        // EMERGENT (carve open like a surface river) for the final stretch -- so it surfaces only as it reaches
+        // the plains, never on a mountainside. Surface columns are never buried (they always open-cut below).
+        boolean caveBuried = isCave && !s.caveEmergent;
         // Carve the water channel (within the half-width) plus a tapered dry bank just outside it,
         // so the river edge slopes into the terrain instead of being cut as a vertical wall.
         // Generous early-out boundary: include the mouth flare so a widened delta near the coast is
@@ -648,10 +689,12 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
                 waterSurfaceY = seatedY;
             }
         } else if (isCave && fineSurfaceY != UNKNOWN_SURFACE_Y) {
-            // CAVE: clamp the gradient water DOWN to just under the fine surface so it never floats where the
-            // dive has daylighted; where it runs UNDER high terrain the gradient is lower and rules (roofed,
-            // via the bore branch below). Only ever LOWERS the surface, so it stays monotone-descending.
-            int ceilSeat = fineSurfaceY - RIVER_INCISION_BLOCKS;
+            // CAVE: clamp the gradient water DOWN under the fine surface so it never floats. BURIED columns keep
+            // a full rock roof above them (CAVE_BURIED_MIN_ROOF_BLOCKS), so the bore below always has room and
+            // the river never open-cuts on a mountainside; EMERGENT columns sit just under the surface so they
+            // daylight into an open channel. Only ever LOWERS the surface, so it stays monotone-descending.
+            int underBy = caveBuried ? CAVE_BURIED_MIN_ROOF_BLOCKS : RIVER_INCISION_BLOCKS;
+            int ceilSeat = fineSurfaceY - underBy;
             if (ceilSeat < waterSurfaceY) {
                 waterSurfaceY = ceilSeat;
             }
@@ -675,127 +718,40 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             waterSurfaceY = seaLevelY;
         }
 
-        // RIVER CAVE (bore through a mountain). When the smoothed fine terrain looms far above the
-        // coarse-driven water surface, the coarse routing ran the river under a mountain the coarse map
-        // didn't resolve. Open-cutting it makes the giant canyon/cliffs the user dislikes; instead carve
-        // a wide-U TUBE around the water and leave the rock above as a roof (ceilY), so the river runs
-        // THROUGH the mountain. The bore opens at the mouth (entrance flare), then widens/heightens
-        // deeper in (higher roof) into a chamber. The channel CROSS-SECTION is a broad U: a central
-        // water core, then a solid floor that climbs a parabola up toward the roof on each side, cupping
-        // the water (user: "a wide U shaped terrain holding the water, not flat side walls"). Where a
-        // pre-existing cavern carved that rock away, the post-gen foundation pass rebuilds the U wall
-        // solid. Columns outside the bore return null -> solid mountain rock.
+        // RIVER CAVE (buried bore). A cave river stays UNDERGROUND for the buried majority of its path: where a
+        // cave column is NOT emergent (the open final stretch), ALWAYS carve a roofed wide-U TUBE around the
+        // water and leave the rock above as a roof (ceilY) -- it never open-cuts, so it cannot daylight on a
+        // mountainside (the user's "no rivers out the side of the mountain"). The buried water seat above keeps
+        // >= CAVE_BURIED_MIN_ROOF_BLOCKS of rock over the water, so a roof always fits; the bore widens and
+        // heightens with the available roof. Columns outside the bore are solid rock (return null). The EMERGENT
+        // final stretch -- and every surface river -- skips this and open-cuts below, surfacing into the plains.
+        // (The old mouth-crater / entrance-flare feathering is retired for now; emergence-mouth polish is a
+        // follow-up. Its constants/helpers -- mouthDistanceBlocks, the DOME_*/TUNNEL_ENTRANCE_* knobs -- are
+        // kept for that pass.)
         int roofHeight = (fineSurfaceY != UNKNOWN_SURFACE_Y) ? (fineSurfaceY - waterSurfaceY) : 0;
-        if (isCave && roofHeight > TUNNEL_ROOF_THRESHOLD) {
-            // Decide tunnel-vs-open by the roof over the river's CENTRELINE, not this column. A tall bank
-            // BESIDE an open river has a high per-column roof but a low centreline roof; keying off the
-            // column misread such banks as "mountain" and left them as vertical plugs / steep dome walls
-            // (user: "the flat raised walls on the side"). Keying off the centreline lets an open river
-            // feather ALL its banks (the open-cut apron below) and reserves the bore/dome for where the
-            // CHANNEL itself runs under high terrain. Sample the centreline point's OWN tile (cheap,
-            // tile-cached) so a far centreline isn't mis-read by clamping to this column's tile.
-            int centreRoof = roofHeight;
-            FineTile centreTile = fetchFineTile((int) Math.round(s.nearestX), (int) Math.round(s.nearestZ));
-            if (centreTile != null) {
-                int centreSurfaceY = sampleFineSurfaceY(centreTile,
-                        (int) Math.round(s.nearestX), (int) Math.round(s.nearestZ), LOCAL_SURFACE_RADIUS);
-                if (centreSurfaceY != UNKNOWN_SURFACE_Y) {
-                    centreRoof = centreSurfaceY - waterSurfaceY;
-                }
-            }
-            if (centreRoof > TUNNEL_ROOF_THRESHOLD) {
-            // ENTRANCE TAPER (user: "when the river is entering a cave ... allow 10-15 blocks or so to
-            // allow the cliff entrances to smooth out to the rivers side"). The bore roofs the channel as
-            // soon as the centreline roof clears the threshold, leaving the rock above the mouth standing
-            // as a vertical face along the FLOW AXIS -- the dome only ever feathered the LATERAL flanks
-            // (dist > tunnelHalf), never the head-on entrance face over the channel itself. So within a
-            // short run of a true opening, keep the river OPEN: fall through to the feathered open-cut
-            // apron below, which ramps the banks down to the water (the side treatment the user is happy
-            // with). Only the buried middle of a longer corridor -- a mouth farther than MOUTH_OPEN_ZONE
-            // both up- and downstream -- bores, so it stays roofed and invisible on the map. mouthLon is
-            // reused as the dome's longitudinal axis below, so this costs one probe, not two.
-            double mouthLon = mouthDistanceBlocks(s.nearestX, s.nearestZ, s.tangentX, s.tangentZ, waterSurfaceY);
-            if (mouthLon >= MOUTH_OPEN_ZONE) {
-            double over = centreRoof - TUNNEL_ROOF_THRESHOLD;
-            double entranceFlare = TUNNEL_ENTRANCE_EXTRA * Math.exp(-over / TUNNEL_ENTRANCE_DECAY);
+        if (caveBuried && fineSurfaceY != UNKNOWN_SURFACE_Y) {
+            double over = Math.max(0.0, roofHeight - TUNNEL_ROOF_THRESHOLD); // 0 under modest cover, grows under peaks
             double tunnelHalf = Math.min(TUNNEL_MAX_HALF_WIDTH,
-                    TUNNEL_BASE_HALF_WIDTH + TUNNEL_WIDEN_PER_ROOF * over + entranceFlare);
-            // Roof Y (shared by the bore and the mouth dome): displace the otherwise-flat ceiling per
-            // column (pointy/round/tall), keep >= CEIL_MIN_ROOF rock above it (no skylights) and
-            // CEIL_MIN_HEADROOM air above the water. fineSurfaceY is known here (roofHeight > threshold).
+                    TUNNEL_BASE_HALF_WIDTH + TUNNEL_WIDEN_PER_ROOF * over);
+            if (s.distanceBlocks > tunnelHalf) {
+                return null; // outside the bore: solid mountain rock (roof + walls)
+            }
             int clearance = (int) Math.round(Math.min((double) TUNNEL_MAX_CLEARANCE,
                     TUNNEL_BASE_CLEARANCE + TUNNEL_CLEARANCE_PER_ROOF * over));
             int ceilY = waterSurfaceY + clearance + ceilingBump(blockX, blockZ);
-            int maxCeilY = fineSurfaceY - CEIL_MIN_ROOF;
+            int maxCeilY = fineSurfaceY - CEIL_MIN_ROOF;                      // keep >= CEIL_MIN_ROOF rock (no skylight)
             if (ceilY > maxCeilY) ceilY = maxCeilY;
             if (ceilY < waterSurfaceY + CEIL_MIN_HEADROOM) ceilY = waterSurfaceY + CEIL_MIN_HEADROOM;
-
-            if (s.distanceBlocks > tunnelHalf) {
-                // MOUTH CRATER (open-sky rounded entrance/exit). Outside the bore the mountain is solid rock
-                // so the cave stays ROOFED and INVISIBLE on the map (30/n) -- EXCEPT around a mouth, where the
-                // rock is rounded down into a feathered open arch that blends the opening into the hillside.
-                // 39/n feathered the LATERAL flanks to the ground (user: "doesnt leave a cliff on the sides");
-                // this rounds the ENTRANCE/EXIT FACE the same way, back along the flow axis, so it no longer
-                // rears up as a vertical stone wall (user: "the entrances and exits ... i dont want to see a
-                // stone wall ... gradually make its way down"). The foundation pass biome-skins the result
-                // into a grassy/snowy rounded hill over the cave.
-                //
-                // The surface is ONE convex crater around the opening, parameterised by an ELLIPTICAL
-                // horizontal distance with a gentle reach on each axis (both scaled to the cap height at the
-                // open-cut apron's ratio): LATERAL = distance beyond the bore rim (reachLat, the 39/n flank),
-                // LONGITUDINAL = distance along the flow to the true opening (reachLon, the new face taper). It
-                // rounds from the opening (mouthY, the roof line) up to the natural surface at the rim and
-                // hands back to undisturbed terrain there (t >= 1), so it always reaches the ground with no
-                // cliff in EITHER axis. The longitudinal axis is a DIRECT distance (slope INDEPENDENT), so a
-                // steep exit no longer crushes the taper into a wall the way a centreline-roof fade would (the
-                // bug 36/n first hit laterally). No-map-line is preserved by reachLon being short: a buried
-                // stretch has no opening within the probe reach (mouthDist == MAX_VALUE => t >= 1 => null =>
-                // roofed + invisible), and a long corridor keeps a buried middle (its centre is > reachLon
-                // from either mouth). The cheap dLat prune skips the probe for far-lateral columns.
-                int mouthY = ceilY + DOME_RIM_LIP;                 // arch meets the cave opening at the roof line
-                int domeHeight = fineSurfaceY - mouthY;            // FULL cap height standing above the opening
-                if (domeHeight <= 0) {
-                    return null; // nothing protruding to round
-                }
-                double dLat = s.distanceBlocks - tunnelHalf;       // lateral overhang beyond the bore rim
-                double reachLat = Math.min(DOME_MAX_REACH, DOME_REACH_PER_HEIGHT * domeHeight)
-                        + BANK_EDGE_VARIATION * bankEdgeNoise(blockX, blockZ); // undulate the edge like the apron
-                if (dLat > reachLat) {
-                    return null; // beyond the lateral flank: natural terrain (cheap prune before the probe)
-                }
-                double reachLon = Math.min(LON_MAX_REACH, DOME_REACH_PER_HEIGHT * domeHeight);
-                double dLon = mouthLon; // reuse the entrance-zone probe (identical args) -- one probe, not two
-                double nx = reachLat > 1e-6 ? dLat / reachLat : 1.0;
-                double nz = reachLon > 1e-6 ? dLon / reachLon : 1.0;
-                double t = Math.sqrt(nx * nx + nz * nz);           // elliptical distance: 1 on the feathered rim
-                if (t >= 1.0) {
-                    return null; // beyond the crater or a buried stretch: roofed mountain, invisible on the map
-                }
-                double domeProfile = 1.0 - (1.0 - t) * (1.0 - t);  // convex: an arch face at the opening, easing FLAT into the ground
-                double erodeAmp = EROSION_DEPTH * Math.min(1.0, domeHeight / EROSION_FULL_HEIGHT);
-                int domeSurfaceY = mouthY + (int) Math.round(domeProfile * domeHeight
-                        + erodeAmp * erosionNoise(blockX, blockZ) * t); // erosion grows outward -> stepped/terraced face, clean rim
-                return new RiverColumn(waterSurfaceY, domeSurfaceY, RiverColumn.OPEN_SKY, isCave); // OPEN-SKY dry rounded arch/hill
-            }
-
-            // Wide-U cross-section: ONE parabola for the solid floor across the whole bore -- deepest at
-            // the centreline (a real water channel), rising smoothly to a cupping rim at the bore edge.
-            // The water fills the bottom of the U implicitly (wherever the floor sits below the surface),
-            // so the channel is held by a broad bowl rather than boxed by vertical walls. (The foundation
-            // pass rebuilds this floor solid where a pre-existing cavern carved it away.)
+            // Wide-U cross-section: one parabola for the solid floor across the bore -- deepest at the centreline
+            // (a real water channel), rising to a cupping rim at the bore edge. (The foundation rebuilds this U
+            // wall solid where a pre-existing cavern carved it away.)
             int headroom = ceilY - waterSurfaceY;
-            int wallRise = Math.max(2, (int) Math.round(headroom * CAVE_WALL_HEIGHT_FRAC)); // rim height above water
-            double frac = tunnelHalf > 1e-6 ? s.distanceBlocks / tunnelHalf : 1.0;          // 0 centre, 1 bore edge
+            int wallRise = Math.max(2, (int) Math.round(headroom * CAVE_WALL_HEIGHT_FRAC));
+            double frac = tunnelHalf > 1e-6 ? s.distanceBlocks / tunnelHalf : 1.0; // 0 centre, 1 bore edge
             double bowl = -MAX_CHANNEL_DEPTH_BLOCKS
                     + Math.pow(frac, CAVE_WALL_EXP) * (MAX_CHANNEL_DEPTH_BLOCKS + wallRise);
             int caveBedY = waterSurfaceY + (int) Math.round(bowl);
             return new RiverColumn(waterSurfaceY, caveBedY, ceilY, isCave);
-            }
-            // else (mouthLon < MOUTH_OPEN_ZONE): inside a cave's entrance zone -> fall through to the
-            // open-cut apron so the mouth cliff ramps down to the water instead of boring under a wall.
-            }
-            // Open river with a tall bank beside it (centre roof <= threshold): fall through to the open-cut
-            // apron below, so the bank feathers into a slope instead of being left as a vertical wall.
         }
 
         // MOUTH FLARE: approaching the sea, widen the channel and pull the bed UP toward sea level, so
@@ -945,6 +901,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         }
         int fineSurfaceY = fineStats.gradeY;
         int maxCeilY = fineSurfaceY - CEIL_MIN_ROOF;
+        // Guarantee a ROOFED starting lake even where the fine terrain is thinner than the dome wants: drop the
+        // lake surface so a roof + headroom always fit (so EVERY spring gets a starting lake -- no orphaned
+        // daylighting channel -- and never an open-sky lake on a slope). This cap is CAVE_BURIED_MIN_ROOF_BLOCKS
+        // below the surface, the SAME datum the buried channel water uses, so the lake and its outflow line up.
+        int roofedSurfaceCap = maxCeilY - CEIL_MIN_HEADROOM;
+        if (lakeSurfaceY > roofedSurfaceCap) {
+            lakeSurfaceY = roofedSurfaceCap;
+        }
 
         // OUTFLOW SPILLWAY: this column lies on the breach iff it is within a narrow band of the source's outflow
         // centreline (the same spline edge source->down[source] the channel carve uses). The breach cuts a wet
@@ -994,15 +958,16 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         }
 
         if (spillway) {
-            // Keep the breach OPEN end-to-end -- never re-seal it with rock at the rim. Roof it like a tunnel
-            // where the terrain is thick enough; where it is too thin, open it to the sky as a short outflow
-            // canyon. Either way it carries the lake's water out, so the lake and the channel stay connected.
+            // Keep the breach OPEN end-to-end -- never re-seal it with rock at the rim, and (per the user's "no
+            // rivers out the side of the mountain") never open it to the SKY either: where the terrain is too
+            // thin to roof at this groove depth, DEEPEN the groove so a roof still fits. It carries the lake's
+            // water out UNDER cover, so the lake and the buried channel stay connected.
             int spillCeilY = Math.max(ceilY, lakeSurfaceY + CAVE_SPILLWAY_HEADROOM_BLOCKS);
             if (spillCeilY > maxCeilY) {
                 spillCeilY = maxCeilY;
             }
             if (spillCeilY - floorY < CEIL_MIN_HEADROOM) {
-                return new RiverColumn(lakeSurfaceY, floorY, RiverColumn.OPEN_SKY, true, true);
+                floorY = spillCeilY - CEIL_MIN_HEADROOM; // deepen the groove to keep a roof (was: open to the sky)
             }
             return new RiverColumn(lakeSurfaceY, floorY, spillCeilY, true, true);
         }
@@ -1020,6 +985,54 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // Dry shore/wall under the dome: report the water surface below the floor so the picker lays no water
         // here (the lake itself is held by the wet bowl columns); roofed + lush so the shore is skinned green.
         return new RiverColumn(floorY - TALUS_DRY_GAP_BLOCKS, floorY, ceilY, true, true);
+    }
+
+    /**
+     * Carve the OPEN plains END LAKE a cave river spills into -- the mirror of {@link #carveSourceCavity}, but
+     * open to the sky and biome-skinned (not a roofed lush dome). Shapes a parabolic water bowl ringed by a
+     * gentle dry shore that feathers up to the surrounding plain. Returns {@code null} beyond the shore (where it
+     * meets the natural ground), so the column falls through to the emergent open channel that feeds the lake.
+     */
+    private RiverColumn carveEndLake(int blockX, int blockZ, RiverRouting.CaveEnd end) {
+        double d = end.distanceBlocks;
+
+        double clampedMeters = Math.max(-32768.0, Math.min(32767.0, end.lakeSurfaceMeters));
+        int lakeSurfaceY = HeightConverter.convertToMinecraftHeight((short) Math.round(clampedMeters), scale)
+                - WATER_INSET_BLOCKS;
+
+        // Seat the lake IN the basin: keep its surface at/under the smoothed fine grade so it never perches above
+        // the plain. (No fine data here -> still carve the pool; the shore feather just cannot clamp to ground.)
+        FineTile fineTile = fetchFineTile(blockX, blockZ);
+        int fineSurfaceY = UNKNOWN_SURFACE_Y;
+        if (fineTile != null) {
+            FineStats fineStats = sampleFineStats(fineTile, blockX, blockZ, FINE_SMOOTH_RADIUS);
+            if (fineStats != null) {
+                fineSurfaceY = fineStats.gradeY;
+            }
+        }
+        if (fineSurfaceY != UNKNOWN_SURFACE_Y && lakeSurfaceY > fineSurfaceY - 1) {
+            lakeSurfaceY = fineSurfaceY - 1; // sit just below the plain surface (a flush basin pond)
+        }
+
+        if (d <= CAVE_END_LAKE_RADIUS_BLOCKS) {
+            // Parabolic water bowl: deepest at the centre, shallowing to the waterline at the pool rim.
+            double frac = CAVE_END_LAKE_RADIUS_BLOCKS > 1e-6 ? d / CAVE_END_LAKE_RADIUS_BLOCKS : 1.0;
+            int depth = (int) Math.round(CAVE_END_LAKE_DEPTH_BLOCKS * (1.0 - frac * frac));
+            if (depth > 0) {
+                return new RiverColumn(lakeSurfaceY, lakeSurfaceY - depth, RiverColumn.OPEN_SKY, true, false);
+            }
+            // Exact pool rim: bed at the waterline, no water laid here (dry).
+            return new RiverColumn(lakeSurfaceY - TALUS_DRY_GAP_BLOCKS, lakeSurfaceY,
+                    RiverColumn.OPEN_SKY, true, false);
+        }
+        // Dry shore: a gentle ramp climbing from the pool rim toward the plain; hand back to natural ground once
+        // the ramp reaches the fine surface (so the lake never raises a mound above the plain).
+        double over = d - CAVE_END_LAKE_RADIUS_BLOCKS;
+        int shoreTopY = lakeSurfaceY + 1 + (int) Math.round(over * CAVE_END_LAKE_SHORE_SLOPE);
+        if (fineSurfaceY != UNKNOWN_SURFACE_Y && shoreTopY >= fineSurfaceY) {
+            return null; // the ramp met the plain: undisturbed natural terrain
+        }
+        return new RiverColumn(shoreTopY - TALUS_DRY_GAP_BLOCKS, shoreTopY, RiverColumn.OPEN_SKY, true, false);
     }
 
     /**
@@ -1517,7 +1530,8 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         // CAVE rivers: build the high-mountain spring network over this region's filled elevation + down[].
         if (CAVE_RIVERS_ENABLED) {
             routing.setupCaveRivers(caveSourceMinElevationMeters, caveSourceRoofMeters,
-                    caveGradientMetersPerBlock, caveMinDropMeters, caveFlatSlopeMetersPerBlock);
+                    caveGradientMetersPerBlock, caveMinDropMeters, caveFlatSlopeMetersPerBlock,
+                    caveEndMaxElevationMeters, CAVE_END_PLAINS_RUN_CELLS, CAVE_EMERGENCE_FRACTION);
         }
         return routing;
     }

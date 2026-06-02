@@ -32,11 +32,17 @@ package com.github.xandergos.terraindiffusionmc.world.river;
  *       thins to a cave mouth, and where it falls slower the channel burrows deeper -- the "natural gradient
  *       dive" the user chose. The provider's existing bore/dome carve reads the resulting roof height and
  *       roofs or daylights each column accordingly.</li>
- *   <li><b>Ends</b> -- {@link #isEnd}: the cell where a path stops because the land has dropped at least
- *       {@code minDropMeters} below the source AND flattened (local slope &le; {@code flatSlopeMetersPerBlock}),
- *       i.e. a lower flat basin -- the open end lake. Also stops at a sink/edge, the {@link #MAX_LENGTH_CELLS}
- *       cap, or where it would merge into an already-claimed cave path (the lower-indexed source wins, keeping
- *       the result order-independent and deterministic).</li>
+ *   <li><b>Ends</b> -- {@link #isEnd}: where the path stops. It keeps following {@code down[]} PAST mid-mountain
+ *       benches until the land both DROPS at least {@code minDropMeters} below the source AND reaches genuine
+ *       low, flat plains (elevation &le; {@code endMaxElevationMeters} and a flat 8-neighbour slope); it then
+ *       scans up to {@code plainsRunCells} further cells and ends on the LOWEST -- the basin floor, so the end
+ *       lake sits INSIDE the plain, not on its rim -- flagged {@link #isEndLake}. It also stops at a sink/edge,
+ *       the {@link #MAX_LENGTH_CELLS} cap, or a merge into an already-claimed cave path (the lower-indexed
+ *       source wins, order-independent), but ONLY a plains stop is flagged {@link #isEndLake} (an open lake);
+ *       the others just terminate underground.</li>
+ *   <li><b>Emergence</b> -- {@link #isEmergent}: the final {@code emergenceFraction} of each path's flow runs
+ *       OPEN on the surface (the river daylights and meanders to the end lake); the earlier majority stays
+ *       buried, so the provider roofs it and never daylights a cave on a mountainside.</li>
  * </ul>
  *
  * <p>Distances use the same D8 step convention as {@link RiverRouting#computeOceanDistance} (orthogonal step
@@ -73,10 +79,15 @@ public final class CaveRiverRouting {
     private final double gradientMetersPerBlock;    // gentle descent of the water surface per block of flow
     private final double minDropMeters;             // a path must drop at least this far before it may end
     private final double flatSlopeMetersPerBlock;   // local slope at/under this counts as "flat" -> end basin
+    private final double endMaxElevationMeters;     // a path may end only at/below this elevation (the low-plains gate)
+    private final int plainsRunCells;               // cells of contiguous plains scanned past the rim to centre the end lake
+    private final double emergenceFraction;         // final fraction of the flow distance carved OPEN on the surface
 
     private final boolean[] source;   // source (cavity-lake centre) cells
     private final boolean[] path;     // all cells on a cave-river path (source..end inclusive)
-    private final boolean[] end;      // end (open end-lake) cells
+    private final boolean[] end;      // end cells (channel terminus; excluded from the channel draw)
+    private final boolean[] endLake;  // end cells that qualify for an OPEN plains end-lake (low + flat)
+    private final boolean[] emergent; // path cells in the final emergenceFraction (surface run); buried elsewhere
     private final float[] waterMeters; // gradient water-surface metres per path cell; NaN off-path
     private int sourceCount;
 
@@ -93,12 +104,16 @@ public final class CaveRiverRouting {
      * @param gradientMetersPerBlock   gentle water-surface descent per block of flow distance (&gt; 0)
      * @param minDropMeters            a path may not end until the land has dropped at least this far
      * @param flatSlopeMetersPerBlock  local slope (metres/block) at/under which the land reads as a flat basin
+     * @param endMaxElevationMeters    a path may end only once it has descended to/below this elevation (low-plains gate)
+     * @param plainsRunCells           cells of contiguous plains scanned past the rim to centre the end lake on the basin floor
+     * @param emergenceFraction        final fraction (0..1) of the flow distance carved OPEN on the surface (the rest is buried)
      */
     public CaveRiverRouting(float[] elevation, int[] down, int rows, int cols, int cellSize,
                             int originX, int originZ, long seed,
                             double minSourceElevationMeters, double sourceRoofMeters,
                             double gradientMetersPerBlock, double minDropMeters,
-                            double flatSlopeMetersPerBlock) {
+                            double flatSlopeMetersPerBlock, double endMaxElevationMeters,
+                            int plainsRunCells, double emergenceFraction) {
         if (elevation.length != rows * cols) {
             throw new IllegalArgumentException("elevation length " + elevation.length + " != " + (rows * cols));
         }
@@ -107,6 +122,12 @@ public final class CaveRiverRouting {
         }
         if (gradientMetersPerBlock <= 0.0) {
             throw new IllegalArgumentException("gradientMetersPerBlock must be > 0 (water must descend)");
+        }
+        if (plainsRunCells < 1) {
+            throw new IllegalArgumentException("plainsRunCells must be >= 1");
+        }
+        if (emergenceFraction < 0.0 || emergenceFraction > 1.0) {
+            throw new IllegalArgumentException("emergenceFraction must be in [0, 1]");
         }
         this.elevation = elevation;
         this.down = down;
@@ -121,11 +142,16 @@ public final class CaveRiverRouting {
         this.gradientMetersPerBlock = gradientMetersPerBlock;
         this.minDropMeters = minDropMeters;
         this.flatSlopeMetersPerBlock = flatSlopeMetersPerBlock;
+        this.endMaxElevationMeters = endMaxElevationMeters;
+        this.plainsRunCells = plainsRunCells;
+        this.emergenceFraction = emergenceFraction;
 
         int n = rows * cols;
         this.source = new boolean[n];
         this.path = new boolean[n];
         this.end = new boolean[n];
+        this.endLake = new boolean[n];
+        this.emergent = new boolean[n];
         this.waterMeters = new float[n];
         java.util.Arrays.fill(this.waterMeters, Float.NaN);
 
@@ -139,8 +165,12 @@ public final class CaveRiverRouting {
     public boolean isSource(int i) { return source[i]; }
     /** @return true if cell {@code i} lies on a cave-river path (source..end inclusive). */
     public boolean isPathCell(int i) { return path[i]; }
-    /** @return true if cell {@code i} is a cave-river end (open end-lake centre). */
+    /** @return true if cell {@code i} is a cave-river end (channel terminus; excluded from the channel draw). */
     public boolean isEnd(int i) { return end[i]; }
+    /** @return true if cell {@code i} is a plains end-lake centre (a low + flat terminus to carve an open lake). */
+    public boolean isEndLake(int i) { return endLake[i]; }
+    /** @return true if cell {@code i} is in the EMERGENT (open surface) final stretch; false where buried. */
+    public boolean isEmergent(int i) { return emergent[i]; }
     /** @return the gradient water-surface elevation (metres) at path cell {@code i}, or {@code NaN} off-path. */
     public float waterMeters(int i) { return waterMeters[i]; }
     /** @return number of cave sources found in this window. */
@@ -176,50 +206,115 @@ public final class CaveRiverRouting {
     }
 
     /**
-     * From each source (ascending cell index, for order-independence), walk {@code down[]} and impose the
-     * gradient water surface, stopping at the first lower-flat basin / a sink / the length cap / an
-     * already-claimed cave cell.
+     * From each source (ascending cell index, for order-independence) walk {@code down[]} downstream, imposing
+     * the gradient water surface. The path runs until it reaches genuine low, flat PLAINS -- then ends on the
+     * basin floor (flagged {@link #isEndLake} for an open end lake) -- or hits a sink/edge, an already-claimed
+     * cave cell, or the {@link #MAX_LENGTH_CELLS} cap. The final {@link #emergenceFraction} of the flow is
+     * flagged {@link #isEmergent} (the open surface run); the rest stays buried.
      */
     private void tracePaths() {
+        int[] cells = new int[MAX_LENGTH_CELLS + 1];        // scratch: this path's cells, source-first
+        double[] dists = new double[MAX_LENGTH_CELLS + 1];  // cumulative flow-distance (blocks) per cell
         for (int s = 0; s < source.length; s++) {
             if (!source[s]) {
                 continue;
             }
             double surf = elevation[s];
-            double w0 = surf - sourceRoofMeters;
+            int n = 0;
+            cells[n] = s;
+            dists[n] = 0.0;
+            n++;
             int i = s;
-            path[i] = true;
-            waterMeters[i] = (float) w0;
             double dist = 0.0;
-            int steps = 0;
-            while (true) {
+            int plainsIdx = -1; // index into cells[] of the first plains-qualified cell (-1 = none yet)
+            while (n <= MAX_LENGTH_CELLS) {
                 int d = down[i];
-                if (d < 0) {
-                    end[i] = true; // drained off the grid edge / into a sink: end here
-                    break;
-                }
-                if (path[d]) {
-                    end[i] = true; // joined an already-claimed cave path: the lower-indexed source owns it
-                    break;
+                if (d < 0 || path[d]) {
+                    break; // drained off the grid / into a sink, or merged into a claimed path: stop at i
                 }
                 int ri = i / cols, ci = i % cols;
                 int dr = d / cols, dc = d % cols;
                 double step = (ri != dr && ci != dc) ? SQRT2 * cellSize : (double) cellSize;
                 dist += step;
-                steps++;
-                double wd = w0 - gradientMetersPerBlock * dist;
+                cells[n] = d;
+                dists[n] = dist;
+                n++;
                 double dropFromSource = surf - elevation[d];
-                double localSlope = Math.abs(elevation[i] - elevation[d]) / step;
-                boolean lowerFlat = dropFromSource >= minDropMeters && localSlope <= flatSlopeMetersPerBlock;
-                path[d] = true;
-                waterMeters[d] = (float) wd;
-                if (lowerFlat || steps >= MAX_LENGTH_CELLS) {
-                    end[d] = true; // reached the lower flat basin (open end lake) or the hard length cap
-                    break;
+                boolean lowFlat = dropFromSource >= minDropMeters
+                        && elevation[d] <= endMaxElevationMeters
+                        && neighborhoodMaxSlope(d) <= flatSlopeMetersPerBlock;
+                if (plainsIdx < 0) {
+                    if (lowFlat) {
+                        plainsIdx = n - 1;
+                        if (plainsRunCells <= 1) {
+                            break; // a one-cell centring window ends right at the rim
+                        }
+                    }
+                } else if (elevation[d] > endMaxElevationMeters || (n - 1 - plainsIdx) >= plainsRunCells - 1) {
+                    break; // left the low area, or scanned the whole centring window
                 }
                 i = d;
             }
+            // Choose the end cell. A plains stop centres on the LOWEST cell of the window (the basin floor);
+            // any other stop just terminates underground at the last cell walked.
+            int endIdx;
+            boolean plainsEnd;
+            if (plainsIdx >= 0) {
+                int lo = plainsIdx;
+                for (int k = plainsIdx + 1; k < n; k++) {
+                    if (elevation[cells[k]] < elevation[cells[lo]]) {
+                        lo = k;
+                    }
+                }
+                endIdx = lo;
+                plainsEnd = true;
+            } else {
+                endIdx = n - 1;
+                plainsEnd = false;
+            }
+            // Claim [0..endIdx], impose the gradient water surface, and flag the final emergenceFraction EMERGENT.
+            double w0 = surf - sourceRoofMeters;
+            double totalLen = dists[endIdx];
+            double emergeStart = totalLen * (1.0 - emergenceFraction);
+            for (int k = 0; k <= endIdx; k++) {
+                int c = cells[k];
+                path[c] = true;
+                waterMeters[c] = (float) (w0 - gradientMetersPerBlock * dists[k]);
+                if (totalLen > 0.0 && dists[k] >= emergeStart) {
+                    emergent[c] = true;
+                }
+            }
+            int endCell = cells[endIdx];
+            end[endCell] = true;
+            if (plainsEnd) {
+                endLake[endCell] = true;
+            }
         }
+    }
+
+    /** Max per-block slope (metres/block) from cell {@code i} to any in-bounds 8-neighbour -- the local relief
+     *  used to test for genuinely FLAT plains (vs a steep bench that merely dipped to a low elevation). */
+    private double neighborhoodMaxSlope(int i) {
+        int r = i / cols, c = i % cols;
+        double e = elevation[i];
+        double maxSlope = 0.0;
+        for (int dr = -1; dr <= 1; dr++) {
+            for (int dc = -1; dc <= 1; dc++) {
+                if (dr == 0 && dc == 0) {
+                    continue;
+                }
+                int nr = r + dr, nc = c + dc;
+                if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) {
+                    continue;
+                }
+                double stepBlocks = (dr != 0 && dc != 0) ? SQRT2 * cellSize : (double) cellSize;
+                double slope = Math.abs(e - elevation[nr * cols + nc]) / stepBlocks;
+                if (slope > maxSlope) {
+                    maxSlope = slope;
+                }
+            }
+        }
+        return maxSlope;
     }
 
     /**
