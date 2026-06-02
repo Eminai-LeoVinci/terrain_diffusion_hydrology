@@ -26,20 +26,20 @@ package com.github.xandergos.terraindiffusionmc.world.river;
  *       pure function of (world position, seed): overlapping region windows agree, so sources never shuffle
  *       across a seam or when the region/halo tiling changes.</li>
  *   <li><b>Paths</b> -- from each source, follow {@code down[]} downstream, marking {@link #isPathCell}.</li>
- *   <li><b>Gradient-dive water surface</b> -- {@link #waterMeters} per path cell: the source's cavity-lake
- *       level ({@code surface - sourceRoofMeters}) minus {@code gradientMetersPerBlock * flowDistance}. It
- *       descends STRICTLY and gently, so where the mountain surface falls faster than the gradient the roof
- *       thins to a cave mouth, and where it falls slower the channel burrows deeper -- the "natural gradient
- *       dive" the user chose. The provider's existing bore/dome carve reads the resulting roof height and
- *       roofs or daylights each column accordingly.</li>
- *   <li><b>Ends</b> -- {@link #isEnd}: where the path stops. It keeps following {@code down[]} PAST mid-mountain
- *       benches until the land both DROPS at least {@code minDropMeters} below the source AND reaches genuine
- *       low, flat plains (elevation &le; {@code endMaxElevationMeters} and a flat 8-neighbour slope); it then
- *       scans up to {@code plainsRunCells} further cells and ends on the LOWEST -- the basin floor, so the end
- *       lake sits INSIDE the plain, not on its rim -- flagged {@link #isEndLake}. It also stops at a sink/edge,
- *       the {@link #MAX_LENGTH_CELLS} cap, or a merge into an already-claimed cave path (the lower-indexed
- *       source wins, order-independent), but ONLY a plains stop is flagged {@link #isEndLake} (an open lake);
- *       the others just terminate underground.</li>
+ *   <li><b>Tapering-depth water surface</b> -- {@link #waterMeters} per path cell: the terrain elevation minus
+ *       a burial depth that TAPERS from {@code sourceRoofMeters} at the spring to ~0 at the end, then a
+ *       downstream running-min (each cell at least {@code gradientMetersPerBlock * step} below the last) so it
+ *       descends STRICTLY -- never uphill, and never overshooting far below the end terrain (the failure of a
+ *       fixed gradient on long paths, which stranded the channel deep underground at the lake). The channel
+ *       thus runs a decent depth under the high ground and rises to daylight only as it nears the end; the
+ *       provider's bore/open carve reads the roof height and roofs or surfaces each column accordingly.</li>
+ *   <li><b>Ends</b> -- {@link #isEnd}: where the path stops. Following {@code down[]} oceanward it ends at the
+ *       FIRST cell that has dropped at least {@code minDropMeters} below the source AND fallen to/below
+ *       {@code endMaxElevationMeters} (genuinely low -- "nearest path to ocean", NOT hunting for flat ground,
+ *       which marched the path on through hills); it then scans up to {@code plainsRunCells} further cells and
+ *       ends on the LOWEST, flagged {@link #isEndLake} for an open end lake. It also stops at a sink/edge, the
+ *       {@link #MAX_LENGTH_CELLS} cap, or a merge into an already-claimed cave path (the lower-indexed source
+ *       wins, order-independent); a low end opens a lake, a merge does not (it flows into the claimed path).</li>
  *   <li><b>Emergence</b> -- {@link #isEmergent}: the final {@code emergenceFraction} of each path's flow runs
  *       OPEN on the surface (the river daylights and meanders to the end lake); the earlier majority stays
  *       buried, so the provider roofs it and never daylights a cave on a mountainside.</li>
@@ -206,11 +206,14 @@ public final class CaveRiverRouting {
     }
 
     /**
-     * From each source (ascending cell index, for order-independence) walk {@code down[]} downstream, imposing
-     * the gradient water surface. The path runs until it reaches genuine low, flat PLAINS -- then ends on the
-     * basin floor (flagged {@link #isEndLake} for an open end lake) -- or hits a sink/edge, an already-claimed
-     * cave cell, or the {@link #MAX_LENGTH_CELLS} cap. The final {@link #emergenceFraction} of the flow is
-     * flagged {@link #isEmergent} (the open surface run); the rest stays buried.
+     * From each source (ascending cell index, for order-independence) walk {@code down[]} downstream -- the same
+     * oceanward steepest-descent chain the surface rivers use -- imposing a water surface that sits a depth
+     * below the terrain TAPERING from {@link #sourceRoofMeters} at the spring to ~0 at the end (so it stays
+     * buried under high ground and rises to daylight only near the end). The path ends at the FIRST genuinely
+     * LOW cell ({@code elevation <= endMaxElevationMeters} after dropping {@code minDropMeters}), centred on the
+     * lowest of the next {@link #plainsRunCells} cells and flagged {@link #isEndLake} for an open end lake -- or
+     * at a sink/edge, an already-claimed cave cell, or the {@link #MAX_LENGTH_CELLS} cap. The final
+     * {@link #emergenceFraction} of the flow is flagged {@link #isEmergent} (the open surface run).
      */
     private void tracePaths() {
         int[] cells = new int[MAX_LENGTH_CELLS + 1];        // scratch: this path's cells, source-first
@@ -240,11 +243,14 @@ public final class CaveRiverRouting {
                 dists[n] = dist;
                 n++;
                 double dropFromSource = surf - elevation[d];
-                boolean lowFlat = dropFromSource >= minDropMeters
-                        && elevation[d] <= endMaxElevationMeters
-                        && neighborhoodMaxSlope(d) <= flatSlopeMetersPerBlock;
+                // End at the FIRST genuinely LOW cell on the oceanward down[] chain. The old gate also required
+                // the cell be FLAT, which made the path march on through hills hunting for flat ground ("hitting
+                // hills a lot more", user); following down[] to the nearest low point IS the "nearest path to
+                // ocean" routing they asked to restore. (neighborhoodMaxSlope/flatSlopeMetersPerBlock now unused.)
+                boolean low = dropFromSource >= minDropMeters
+                        && elevation[d] <= endMaxElevationMeters;
                 if (plainsIdx < 0) {
-                    if (lowFlat) {
+                    if (low) {
                         plainsIdx = n - 1;
                         if (plainsRunCells <= 1) {
                             break; // a one-cell centring window ends right at the rim
@@ -272,14 +278,27 @@ public final class CaveRiverRouting {
                 endIdx = n - 1;
                 plainsEnd = false;
             }
-            // Claim [0..endIdx], impose the gradient water surface, and flag the final emergenceFraction EMERGENT.
-            double w0 = surf - sourceRoofMeters;
+            // Claim [0..endIdx] and impose the cave water surface: the terrain elevation minus a burial depth
+            // that TAPERS from sourceRoofMeters at the spring to ~0 at the end, so the channel runs a decent
+            // depth beneath the mountains and rises to daylight only as it nears the end lake (user). A
+            // downstream running-min -- each cell at least gradientMetersPerBlock*step below the last -- keeps it
+            // STRICTLY descending (never uphill, never a step back up) and, because the taper pins the end cell
+            // to its own terrain, it cannot overshoot far below the surface and strand the channel underground
+            // at the lake (the "weird near the end" the fixed gradient produced on long paths). The final
+            // emergenceFraction is flagged EMERGENT (forced open) as a backstop to the roof-thins-out surfacing.
             double totalLen = dists[endIdx];
             double emergeStart = totalLen * (1.0 - emergenceFraction);
+            double prevW = surf - sourceRoofMeters; // spring lake level: sourceRoofMeters below the mountain surface
             for (int k = 0; k <= endIdx; k++) {
                 int c = cells[k];
                 path[c] = true;
-                waterMeters[c] = (float) (w0 - gradientMetersPerBlock * dists[k]);
+                double frac = (totalLen > 0.0) ? dists[k] / totalLen : 1.0;          // 0 at the spring, 1 at the end
+                double depth = sourceRoofMeters * (1.0 - frac);                      // burial depth: roof -> 0
+                double target = elevation[c] - depth;                                // follow terrain down at depth
+                double step = (k > 0) ? (dists[k] - dists[k - 1]) : 0.0;
+                double w = Math.min(target, prevW - gradientMetersPerBlock * step);  // cap rises -> monotone descent
+                waterMeters[c] = (float) w;
+                prevW = w;
                 if (totalLen > 0.0 && dists[k] >= emergeStart) {
                     emergent[c] = true;
                 }

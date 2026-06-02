@@ -269,12 +269,14 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     /** Cave-river SOURCE gate: a spring only forms on coarse terrain at/above this block-Y (deep enough in a
      *  hill/mountain for a roof). Primary frequency/feel knob -- raise for rarer, higher mountain-only caves. */
     private static final int CAVE_SOURCE_MIN_BLOCK_Y = 150;
-    /** Blocks the source cavity-lake surface sits below the mountain surface (> {@link #TUNNEL_ROOF_THRESHOLD}
-     *  so the spring starts ROOFED/bored, not open). */
-    private static final int CAVE_SOURCE_ROOF_BLOCKS = 44;
-    /** Gentle water-surface descent of a cave river, in blocks of drop per block of flow. Lower = it stays
-     *  buried longer under high terrain; higher = it dives steeper (daylights / ends sooner). */
-    private static final double CAVE_GRADIENT_BLOCKS_PER_BLOCK = 0.025;
+    /** Burial depth (blocks) at the SPRING: the cavity-lake surface (and the channel water) start this far below
+     *  the mountain surface, then the planner TAPERS the depth to ~0 by the end lake. The primary "how deep /
+     *  how buried" knob -- raise so the river starts lower and does not hug the surface so soon (user). */
+    private static final int CAVE_SOURCE_ROOF_BLOCKS = 60;
+    /** Minimum gentle descent (blocks of drop per block of flow) enforced on the cave water surface so it stays
+     *  STRICTLY downhill across flat/rising terrain. With the tapering-depth profile this is just the anti-uphill
+     *  floor (not the primary descent, which follows the terrain down) -- keep it small so it never overshoots. */
+    private static final double CAVE_GRADIENT_BLOCKS_PER_BLOCK = 0.012;
     /** A cave river may not end until the land has dropped at least this many blocks below its source. */
     private static final int CAVE_MIN_DROP_BLOCKS = 30;
     /** Local terrain slope (blocks/block) at/under which the land reads as a flat basin -- the end lake. */
@@ -285,12 +287,15 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     /** Cells of contiguous plains scanned past the first low+flat cell to centre the end lake on the basin floor
      *  (so it sits inside the plain, not on its rim). */
     private static final int CAVE_END_PLAINS_RUN_CELLS = 4;
-    /** Final fraction of each cave river's flow distance carved OPEN on the surface (it daylights and runs to
-     *  the end lake); the earlier ~65-75% stays buried + roofed, so a cave never daylights on a mountainside. */
-    private static final double CAVE_EMERGENCE_FRACTION = 0.30;
-    /** Rock kept above a BURIED cave's water (= CEIL_MIN_ROOF + CEIL_MIN_HEADROOM): the water is clamped this
-     *  far under the smoothed fine surface so a roof always fits and the channel never open-cuts mid-route. */
-    private static final int CAVE_BURIED_MIN_ROOF_BLOCKS = 6;
+    /** Final fraction of each cave river's flow distance FORCED open on the surface as a backstop, even if a
+     *  roof still happens to fit there -- so the channel always daylights into the end lake. The taper already
+     *  thins the roof out near the end, so this is secondary; keep it modest to favour "mostly underground". */
+    private static final double CAVE_EMERGENCE_FRACTION = 0.20;
+    /** Minimum CENTRELINE roof (blocks of rock over the water) for a cave column to BORE (stay buried) rather
+     *  than open-cut (surface). Decided on the centreline so the whole channel width agrees (no half-bore seam).
+     *  Lower = stays buried through thinner cover; higher = surfaces sooner. The river open-cuts -- surfaces --
+     *  wherever the descending terrain thins the roof below this, which the taper drives to happen near the end. */
+    private static final int CAVE_BURIED_MIN_ROOF_BLOCKS = 8;
 
     // --- Cave END LAKE: the open, plains-floor lake a cave river spills into (mirror of the source cavity, open) ---
     /** Radius (blocks) of the end lake's water pool (~2x = the lake width); a parabolic bowl within it. */
@@ -617,10 +622,6 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         if (halfWidth <= 1e-6) {
             return null;
         }
-        // A cave column is BURIED (always roof it, never open-cut) for the first ~65-75% of its path, and
-        // EMERGENT (carve open like a surface river) for the final stretch -- so it surfaces only as it reaches
-        // the plains, never on a mountainside. Surface columns are never buried (they always open-cut below).
-        boolean caveBuried = isCave && !s.caveEmergent;
         // Carve the water channel (within the half-width) plus a tapered dry bank just outside it,
         // so the river edge slopes into the terrain instead of being cut as a vertical wall.
         // Generous early-out boundary: include the mouth flare so a widened delta near the coast is
@@ -688,15 +689,21 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             if (seatedY < waterSurfaceY) {
                 waterSurfaceY = seatedY;
             }
-        } else if (isCave && fineSurfaceY != UNKNOWN_SURFACE_Y) {
-            // CAVE: clamp the gradient water DOWN under the fine surface so it never floats. BURIED columns keep
-            // a full rock roof above them (CAVE_BURIED_MIN_ROOF_BLOCKS), so the bore below always has room and
-            // the river never open-cuts on a mountainside; EMERGENT columns sit just under the surface so they
-            // daylight into an open channel. Only ever LOWERS the surface, so it stays monotone-descending.
-            int underBy = caveBuried ? CAVE_BURIED_MIN_ROOF_BLOCKS : RIVER_INCISION_BLOCKS;
-            int ceilSeat = fineSurfaceY - underBy;
-            if (ceilSeat < waterSurfaceY) {
-                waterSurfaceY = ceilSeat;
+        } else if (isCave) {
+            // CAVE: clamp the tapering water DOWN so it never floats above the ground, seated on the MONOTONE
+            // CENTRELINE floor (s.fineFloorY) -- one value lerped along the centreline, FLAT across the channel
+            // width -- exactly like a surface river. The old clamp used the per-column fine grade, which varied
+            // across the width and along flow, so the water TERRACED into mismatched steps ("water against the
+            // stream", user). min of two descending values stays monotone and only ever LOWERS the water: under
+            // high ground the taper is far below the surface so this does nothing (the channel stays deep +
+            // buried), and only near the end -- where the terrain has descended onto the water -- does it seat
+            // the water just under the surface so it daylights. Fall back to the per-column grade only at a
+            // region edge with no centreline floor data (rare).
+            int seatY = (s.fineFloorY != RiverRouting.UNKNOWN_FLOOR_Y)
+                    ? s.fineFloorY - RIVER_INCISION_BLOCKS
+                    : (fineSurfaceY != UNKNOWN_SURFACE_Y ? fineSurfaceY - RIVER_INCISION_BLOCKS : waterSurfaceY);
+            if (seatY < waterSurfaceY) {
+                waterSurfaceY = seatY;
             }
         }
 
@@ -718,18 +725,22 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
             waterSurfaceY = seaLevelY;
         }
 
-        // RIVER CAVE (buried bore). A cave river stays UNDERGROUND for the buried majority of its path: where a
-        // cave column is NOT emergent (the open final stretch), ALWAYS carve a roofed wide-U TUBE around the
-        // water and leave the rock above as a roof (ceilY) -- it never open-cuts, so it cannot daylight on a
-        // mountainside (the user's "no rivers out the side of the mountain"). The buried water seat above keeps
-        // >= CAVE_BURIED_MIN_ROOF_BLOCKS of rock over the water, so a roof always fits; the bore widens and
-        // heightens with the available roof. Columns outside the bore are solid rock (return null). The EMERGENT
-        // final stretch -- and every surface river -- skips this and open-cuts below, surfacing into the plains.
-        // (The old mouth-crater / entrance-flare feathering is retired for now; emergence-mouth polish is a
-        // follow-up. Its constants/helpers -- mouthDistanceBlocks, the DOME_*/TUNNEL_ENTRANCE_* knobs -- are
-        // kept for that pass.)
+        // RIVER CAVE (buried bore) vs OPEN-CUT (surface). A cave river stays UNDERGROUND while real rock stands
+        // over the water, and surfaces only where the descending terrain thins that roof out (near the end) --
+        // "mostly underground, surfacing only near the end lake" (user). The decision is made on the CENTRELINE
+        // roof (s.fineFloorY - water), so the whole channel width agrees -- a per-column test would bore one
+        // bank and daylight the other. Bore where centrelineRoof >= CAVE_BURIED_MIN_ROOF_BLOCKS; otherwise (the
+        // roof has thinned, or the forced EMERGENT tail) fall through and open-cut so the river daylights. The
+        // tapering water seat keeps the roof deep under high ground and thins it only as the land descends, so
+        // the open stretch lands in low, gentle terrain -- not punched through a mountainside. Inside a bore,
+        // columns beyond the tunnel half-width are solid rock (return null). (The old mouth-crater / entrance
+        // feathering is retired for now -- mouthDistanceBlocks, the DOME_*/TUNNEL_ENTRANCE_* knobs are kept for
+        // a later emergence-mouth polish pass.)
         int roofHeight = (fineSurfaceY != UNKNOWN_SURFACE_Y) ? (fineSurfaceY - waterSurfaceY) : 0;
-        if (caveBuried && fineSurfaceY != UNKNOWN_SURFACE_Y) {
+        int centrelineRoof = (isCave && s.fineFloorY != RiverRouting.UNKNOWN_FLOOR_Y)
+                ? (s.fineFloorY - waterSurfaceY) : roofHeight;
+        boolean caveBore = isCave && !s.caveEmergent && centrelineRoof >= CAVE_BURIED_MIN_ROOF_BLOCKS;
+        if (caveBore && fineSurfaceY != UNKNOWN_SURFACE_Y) {
             double over = Math.max(0.0, roofHeight - TUNNEL_ROOF_THRESHOLD); // 0 under modest cover, grows under peaks
             double tunnelHalf = Math.min(TUNNEL_MAX_HALF_WIDTH,
                     TUNNEL_BASE_HALF_WIDTH + TUNNEL_WIDEN_PER_ROOF * over);
@@ -903,8 +914,8 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         int maxCeilY = fineSurfaceY - CEIL_MIN_ROOF;
         // Guarantee a ROOFED starting lake even where the fine terrain is thinner than the dome wants: drop the
         // lake surface so a roof + headroom always fit (so EVERY spring gets a starting lake -- no orphaned
-        // daylighting channel -- and never an open-sky lake on a slope). This cap is CAVE_BURIED_MIN_ROOF_BLOCKS
-        // below the surface, the SAME datum the buried channel water uses, so the lake and its outflow line up.
+        // daylighting channel -- and never an open-sky lake on a slope). The cap keeps CEIL_MIN_ROOF rock plus
+        // CEIL_MIN_HEADROOM of air above the water; the deep tapering spring level usually sits well below it.
         int roofedSurfaceCap = maxCeilY - CEIL_MIN_HEADROOM;
         if (lakeSurfaceY > roofedSurfaceCap) {
             lakeSurfaceY = roofedSurfaceCap;

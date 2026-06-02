@@ -1002,11 +1002,12 @@ public final class RiverRouting {
 
     /**
      * Per-column query for the CAVE-river network (mirrors {@link #sampleColumn} but over
-     * {@link CaveRiverRouting} paths). The water surface is the cave's GRADIENT profile (not the coarse
-     * terrain); {@code oceanDistanceBlocks} is forced negative (a cave river is inland -- no mouth ramp or
-     * flare) and {@code fineFloorY} is UNKNOWN (the provider must NOT seat cave water on the valley floor --
-     * the gradient is authoritative, clamped only DOWN to the surface so it never floats). Returns
-     * {@link Sample#NONE} when no cave edge is near (or cave rivers are not set up).
+     * {@link CaveRiverRouting} paths). The water surface is the cave's TAPERING profile (a depth below the
+     * terrain shrinking to ~0 at the end), {@code oceanDistanceBlocks} is forced negative (a cave river is
+     * inland -- no mouth ramp or flare), and {@code fineFloorY} is the MONOTONE centreline floor: the provider
+     * seats the cave water just under it so it never floats, flat across the channel width (NOT the per-column
+     * grade, which terraced the water sideways). Returns {@link Sample#NONE} when no cave edge is near (or cave
+     * rivers are not set up).
      */
     public Sample sampleCaveColumn(double worldX, double worldZ) {
         CaveRiverRouting caves = caveRivers;
@@ -1037,12 +1038,21 @@ public final class RiverRouting {
                 double flow = riverThreshold; // nominal cave-river width (spring-fed; accum is ~0 at a high source)
                 double halfWidth = halfWidthFor(flow);
                 if (dist < best.distanceBlocks) {
-                    double water = lerp(caves.waterMeters(i), caves.waterMeters(d), t); // GRADIENT water surface
+                    double water = lerp(caves.waterMeters(i), caves.waterMeters(d), t); // tapering water surface
                     double bed = water - channelDepth;
+                    // Monotone centreline floor (same lerp as sampleColumn): the provider seats the cave water
+                    // just UNDER it so it never floats above the ground, FLAT across the channel width -- the fix
+                    // for the sideways-terraced "water against the stream". min(taper, floor) only ever lowers
+                    // the water (monotone) and leaves it deep + buried wherever the floor is high (under hills).
+                    int fi = monoFloorY(i);
+                    int fd = monoFloorY(d);
+                    int floorY = (fi == UNKNOWN_FLOOR_Y || fd == UNKNOWN_FLOOR_Y)
+                            ? UNKNOWN_FLOOR_Y
+                            : (int) Math.round(lerp(fi, fd, t));
                     best = new Sample(dist <= halfWidth, water, bed, dist, halfWidth, flow,
                             -1.0,                      // inland: no ocean ramp / mouth flare
                             proj[2], proj[3], proj[4], proj[5],
-                            UNKNOWN_FLOOR_Y,           // do NOT seat cave water on the valley floor
+                            floorY,                    // seat the cave water just under the centreline floor
                             caves.isEmergent(i));      // open surface run near the end -> carve open, not bored
                 }
             }
