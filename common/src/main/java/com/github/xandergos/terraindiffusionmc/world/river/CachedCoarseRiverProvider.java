@@ -281,9 +281,11 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
     private static final int CAVE_MIN_DROP_BLOCKS = 30;
     /** Local terrain slope (blocks/block) at/under which the land reads as a flat basin -- the end lake. */
     private static final double CAVE_FLAT_SLOPE_BLOCKS_PER_BLOCK = 0.06;
-    /** A cave river may end only once it descends to/below this block-Y -- the "close to sea level" plains gate.
-     *  It keeps boring under hills, past mid-mountain benches, until the land here is genuinely low AND flat. */
-    private static final int CAVE_END_MAX_BLOCK_Y = 80;
+    /** Block-Y the cave river descends to before it ENDS -- now SEA LEVEL, because the destination is the OCEAN
+     *  (the sea water takes over at the terminus), not a plains lake. Doubles as the sea-reach gate on sources:
+     *  a spring forms only if its down[] chain reaches this Y within MAX_LENGTH_CELLS (high ground CLOSE to the
+     *  ocean), so every cave river can run to the sea and emerge instead of boring forever underground. */
+    private static final int CAVE_END_MAX_BLOCK_Y = 63;
     /** Cells of contiguous plains scanned past the first low+flat cell to centre the end lake on the basin floor
      *  (so it sits inside the plain, not on its rim). */
     private static final int CAVE_END_PLAINS_RUN_CELLS = 4;
@@ -726,20 +728,20 @@ public final class CachedCoarseRiverProvider implements RiverProvider {
         }
 
         // RIVER CAVE (buried bore) vs OPEN-CUT (surface). A cave river stays UNDERGROUND while real rock stands
-        // over the water, and surfaces only where the descending terrain thins that roof out (near the end) --
-        // "mostly underground, surfacing only near the end lake" (user). The decision is made on the CENTRELINE
-        // roof (s.fineFloorY - water), so the whole channel width agrees -- a per-column test would bore one
-        // bank and daylight the other. Bore where centrelineRoof >= CAVE_BURIED_MIN_ROOF_BLOCKS; otherwise (the
-        // roof has thinned, or the forced EMERGENT tail) fall through and open-cut so the river daylights. The
-        // tapering water seat keeps the roof deep under high ground and thins it only as the land descends, so
-        // the open stretch lands in low, gentle terrain -- not punched through a mountainside. Inside a bore,
-        // columns beyond the tunnel half-width are solid rock (return null). (The old mouth-crater / entrance
-        // feathering is retired for now -- mouthDistanceBlocks, the DOME_*/TUNNEL_ENTRANCE_* knobs are kept for
-        // a later emergence-mouth polish pass.)
+        // over the water, and surfaces only where the descending land thins that roof out -- which, routing to
+        // the OCEAN, happens near the COAST. The decision is made PURELY on the CENTRELINE roof (s.fineFloorY -
+        // water), uniform across the channel width (a per-column test would bore one bank and daylight the
+        // other). Bore where centrelineRoof >= CAVE_BURIED_MIN_ROOF_BLOCKS; otherwise open-cut. THIS IS THE
+        // CRATER FIX: open-cut fires ONLY where the roof is already thin (the water sits within a few blocks of
+        // the fine surface), so the cut is always shallow -- never a deep feathered "meteor strike" bowl down to
+        // water that sits far below a coarse-low / fine-high spot (the old forced-emergence failure). Inside a
+        // bore, columns beyond the tunnel half-width are solid rock (return null). (The old mouth-crater /
+        // entrance feathering is retired -- mouthDistanceBlocks, the DOME_*/TUNNEL_ENTRANCE_* knobs are kept for
+        // a later emergence-mouth polish pass; the caveEmergent flag is retained but no longer drives the carve.)
         int roofHeight = (fineSurfaceY != UNKNOWN_SURFACE_Y) ? (fineSurfaceY - waterSurfaceY) : 0;
         int centrelineRoof = (isCave && s.fineFloorY != RiverRouting.UNKNOWN_FLOOR_Y)
                 ? (s.fineFloorY - waterSurfaceY) : roofHeight;
-        boolean caveBore = isCave && !s.caveEmergent && centrelineRoof >= CAVE_BURIED_MIN_ROOF_BLOCKS;
+        boolean caveBore = isCave && centrelineRoof >= CAVE_BURIED_MIN_ROOF_BLOCKS;
         if (caveBore && fineSurfaceY != UNKNOWN_SURFACE_Y) {
             double over = Math.max(0.0, roofHeight - TUNNEL_ROOF_THRESHOLD); // 0 under modest cover, grows under peaks
             double tunnelHalf = Math.min(TUNNEL_MAX_HALF_WIDTH,

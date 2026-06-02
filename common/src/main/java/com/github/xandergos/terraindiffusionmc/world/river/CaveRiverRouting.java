@@ -27,22 +27,20 @@ package com.github.xandergos.terraindiffusionmc.world.river;
  *       across a seam or when the region/halo tiling changes.</li>
  *   <li><b>Paths</b> -- from each source, follow {@code down[]} downstream, marking {@link #isPathCell}.</li>
  *   <li><b>Tapering-depth water surface</b> -- {@link #waterMeters} per path cell: the terrain elevation minus
- *       a burial depth that TAPERS from {@code sourceRoofMeters} at the spring to ~0 at the end, then a
- *       downstream running-min (each cell at least {@code gradientMetersPerBlock * step} below the last) so it
- *       descends STRICTLY -- never uphill, and never overshooting far below the end terrain (the failure of a
- *       fixed gradient on long paths, which stranded the channel deep underground at the lake). The channel
- *       thus runs a decent depth under the high ground and rises to daylight only as it nears the end; the
+ *       a burial depth that TAPERS from {@code sourceRoofMeters} at the spring to ~0 at the sea, FLOORED at sea
+ *       level, then a downstream running-min (each cell at least {@code gradientMetersPerBlock * step} below the
+ *       last) so it descends STRICTLY -- never uphill, never below the ocean. The channel thus runs a decent
+ *       depth under the high ground and rises to daylight only as the land drops to meet it near the coast; the
  *       provider's bore/open carve reads the roof height and roofs or surfaces each column accordingly.</li>
  *   <li><b>Ends</b> -- {@link #isEnd}: where the path stops. Following {@code down[]} oceanward it ends at the
- *       FIRST cell that has dropped at least {@code minDropMeters} below the source AND fallen to/below
- *       {@code endMaxElevationMeters} (genuinely low -- "nearest path to ocean", NOT hunting for flat ground,
- *       which marched the path on through hills); it then scans up to {@code plainsRunCells} further cells and
- *       ends on the LOWEST, flagged {@link #isEndLake} for an open end lake. It also stops at a sink/edge, the
+ *       FIRST cell that has descended to/below {@code endMaxElevationMeters} (SEA LEVEL -- the river's goal is
+ *       the OCEAN, where the sea water takes over; NOT a plains lake), or at a sink/edge, the
  *       {@link #MAX_LENGTH_CELLS} cap, or a merge into an already-claimed cave path (the lower-indexed source
- *       wins, order-independent); a low end opens a lake, a merge does not (it flows into the claimed path).</li>
- *   <li><b>Emergence</b> -- {@link #isEmergent}: the final {@code emergenceFraction} of each path's flow runs
- *       OPEN on the surface (the river daylights and meanders to the end lake); the earlier majority stays
- *       buried, so the provider roofs it and never daylights a cave on a mountainside.</li>
+ *       wins, order-independent). No end lake is carved; sources are gated (see {@link #reachesSea}) so every
+ *       path can actually reach the sea and emerge, rather than boring forever and never daylighting.</li>
+ *   <li><b>Emergence</b> -- the river surfaces wherever the descending land thins its rock roof below the
+ *       provider's bore threshold (near the coast), so it daylights and runs open into the sea. ({@link
+ *       #isEmergent}/{@code emergenceFraction} are retained but no longer drive the carve -- the roof test does.)</li>
  * </ul>
  *
  * <p>Distances use the same D8 step convention as {@link RiverRouting#computeOceanDistance} (orthogonal step
@@ -182,9 +180,14 @@ public final class CaveRiverRouting {
     private int absCellRow(int i) { return originZ / cellSize + (i / cols); }
 
     /**
-     * One candidate per absolute super-block, promoted to a source iff high enough and it has a downhill exit.
-     * The candidate's absolute cell is a pure function of (super-block index, seed), so the same world block
-     * yields the same candidate in every overlapping region window (seam-stable, tiling-invariant).
+     * One candidate per absolute super-block, promoted to a source iff it is high enough, has a downhill exit,
+     * AND its {@code down[]} chain reaches the SEA ({@code elevation <= endMaxElevationMeters}) within
+     * {@link #MAX_LENGTH_CELLS} -- so every cave river can actually run to the ocean and EMERGE (the user's
+     * "high elevation close to the ocean, as it descends fast" rule), never an orphan that bores forever and
+     * never daylights. The candidate's absolute cell is a pure function of (super-block index, seed), so the
+     * same world block yields the same candidate in every overlapping region window (seam-stable); the
+     * sea-reach test can disagree only for a marginal source whose ocean sits right at the window edge -- rare,
+     * and the channel is buried there.
      */
     private void detectSources() {
         for (int i = 0; i < source.length; i++) {
@@ -198,22 +201,42 @@ public final class CaveRiverRouting {
                     + (int) Math.round(jitter(sbC, sbR, 0x7A9E) * JITTER_RADIUS_CELLS);
             if (absC == candAbsC && absR == candAbsR
                     && elevation[i] >= minSourceElevationMeters
-                    && down[i] >= 0) {
+                    && down[i] >= 0
+                    && reachesSea(i)) {
                 source[i] = true;
                 sourceCount++;
             }
         }
     }
 
+    /** @return true if the {@code down[]} chain from cell {@code start} descends to the sea
+     *  ({@code elevation <= endMaxElevationMeters}) within {@link #MAX_LENGTH_CELLS} steps -- i.e. this spring
+     *  can run a river all the way down to the ocean (close enough that it will emerge, not bore forever). */
+    private boolean reachesSea(int start) {
+        int i = start;
+        for (int steps = 0; steps <= MAX_LENGTH_CELLS; steps++) {
+            if (elevation[i] <= endMaxElevationMeters) {
+                return true; // descended to sea level: the ocean is reachable
+            }
+            int d = down[i];
+            if (d < 0) {
+                return false; // ran off the grid / into a sink before reaching the sea
+            }
+            i = d;
+        }
+        return false; // still above sea level after MAX_LENGTH_CELLS: the ocean is too far -> no spring here
+    }
+
     /**
      * From each source (ascending cell index, for order-independence) walk {@code down[]} downstream -- the same
-     * oceanward steepest-descent chain the surface rivers use -- imposing a water surface that sits a depth
-     * below the terrain TAPERING from {@link #sourceRoofMeters} at the spring to ~0 at the end (so it stays
-     * buried under high ground and rises to daylight only near the end). The path ends at the FIRST genuinely
-     * LOW cell ({@code elevation <= endMaxElevationMeters} after dropping {@code minDropMeters}), centred on the
-     * lowest of the next {@link #plainsRunCells} cells and flagged {@link #isEndLake} for an open end lake -- or
-     * at a sink/edge, an already-claimed cave cell, or the {@link #MAX_LENGTH_CELLS} cap. The final
-     * {@link #emergenceFraction} of the flow is flagged {@link #isEmergent} (the open surface run).
+     * oceanward steepest-descent chain the surface rivers use -- all the way to the SEA. The path ends at the
+     * first cell that has descended to/below {@code endMaxElevationMeters} (sea level -- the river's ultimate
+     * goal is the ocean, NOT a plains lake), or at a sink/edge, an already-claimed cave cell, or the
+     * {@link #MAX_LENGTH_CELLS} cap. The water surface sits a depth below the terrain TAPERING from
+     * {@link #sourceRoofMeters} at the spring to ~0 at the sea, floored at sea level and folded with a
+     * downstream running-min so it descends STRICTLY (never uphill) -- buried under the high ground, rising to
+     * daylight only as the land drops to meet the sea. No end lake is flagged: the ocean takes over at the
+     * terminus.
      */
     private void tracePaths() {
         int[] cells = new int[MAX_LENGTH_CELLS + 1];        // scratch: this path's cells, source-first
@@ -229,7 +252,8 @@ public final class CaveRiverRouting {
             n++;
             int i = s;
             double dist = 0.0;
-            int plainsIdx = -1; // index into cells[] of the first plains-qualified cell (-1 = none yet)
+            // Follow down[] oceanward until the land descends to sea level (the destination is the OCEAN, not a
+            // plains lake), or the chain hits a sink/edge, an already-claimed cave path, or the length cap.
             while (n <= MAX_LENGTH_CELLS) {
                 int d = down[i];
                 if (d < 0 || path[d]) {
@@ -242,72 +266,36 @@ public final class CaveRiverRouting {
                 cells[n] = d;
                 dists[n] = dist;
                 n++;
-                double dropFromSource = surf - elevation[d];
-                // End at the FIRST genuinely LOW cell on the oceanward down[] chain. The old gate also required
-                // the cell be FLAT, which made the path march on through hills hunting for flat ground ("hitting
-                // hills a lot more", user); following down[] to the nearest low point IS the "nearest path to
-                // ocean" routing they asked to restore. (neighborhoodMaxSlope/flatSlopeMetersPerBlock now unused.)
-                boolean low = dropFromSource >= minDropMeters
-                        && elevation[d] <= endMaxElevationMeters;
-                if (plainsIdx < 0) {
-                    if (low) {
-                        plainsIdx = n - 1;
-                        if (plainsRunCells <= 1) {
-                            break; // a one-cell centring window ends right at the rim
-                        }
-                    }
-                } else if (elevation[d] > endMaxElevationMeters || (n - 1 - plainsIdx) >= plainsRunCells - 1) {
-                    break; // left the low area, or scanned the whole centring window
+                if (elevation[d] <= endMaxElevationMeters) {
+                    break; // descended to sea level: the ocean takes over here -- this is the terminus
                 }
                 i = d;
             }
-            // Choose the end cell. A plains stop centres on the LOWEST cell of the window (the basin floor);
-            // any other stop just terminates underground at the last cell walked.
-            int endIdx;
-            boolean plainsEnd;
-            if (plainsIdx >= 0) {
-                int lo = plainsIdx;
-                for (int k = plainsIdx + 1; k < n; k++) {
-                    if (elevation[cells[k]] < elevation[cells[lo]]) {
-                        lo = k;
-                    }
-                }
-                endIdx = lo;
-                plainsEnd = true;
-            } else {
-                endIdx = n - 1;
-                plainsEnd = false;
-            }
-            // Claim [0..endIdx] and impose the cave water surface: the terrain elevation minus a burial depth
-            // that TAPERS from sourceRoofMeters at the spring to ~0 at the end, so the channel runs a decent
-            // depth beneath the mountains and rises to daylight only as it nears the end lake (user). A
-            // downstream running-min -- each cell at least gradientMetersPerBlock*step below the last -- keeps it
-            // STRICTLY descending (never uphill, never a step back up) and, because the taper pins the end cell
-            // to its own terrain, it cannot overshoot far below the surface and strand the channel underground
-            // at the lake (the "weird near the end" the fixed gradient produced on long paths). The final
-            // emergenceFraction is flagged EMERGENT (forced open) as a backstop to the roof-thins-out surfacing.
+            int endIdx = n - 1; // terminus: where the chain met the sea (or hit a sink / edge / merge / cap)
+            // Impose the cave water surface over [0..endIdx]: the terrain elevation minus a burial depth that
+            // TAPERS from sourceRoofMeters at the spring to ~0 at the sea, FLOORED at sea level, folded with a
+            // downstream running-min (each cell at least gradientMetersPerBlock*step below the last) so it
+            // descends STRICTLY -- never uphill, never a step back up. It rides a decent depth under the high
+            // ground and rises to daylight only as the land drops to meet it near the coast; the sea-level floor
+            // means it can never overshoot below the ocean and strand the channel underground at the mouth.
             double totalLen = dists[endIdx];
-            double emergeStart = totalLen * (1.0 - emergenceFraction);
             double prevW = surf - sourceRoofMeters; // spring lake level: sourceRoofMeters below the mountain surface
             for (int k = 0; k <= endIdx; k++) {
                 int c = cells[k];
                 path[c] = true;
-                double frac = (totalLen > 0.0) ? dists[k] / totalLen : 1.0;          // 0 at the spring, 1 at the end
+                double frac = (totalLen > 0.0) ? dists[k] / totalLen : 1.0;          // 0 at the spring, 1 at the sea
                 double depth = sourceRoofMeters * (1.0 - frac);                      // burial depth: roof -> 0
                 double target = elevation[c] - depth;                                // follow terrain down at depth
                 double step = (k > 0) ? (dists[k] - dists[k - 1]) : 0.0;
                 double w = Math.min(target, prevW - gradientMetersPerBlock * step);  // cap rises -> monotone descent
+                if (w < 0.0) {
+                    w = 0.0;                                                         // sea level (metres): never below the ocean
+                }
                 waterMeters[c] = (float) w;
                 prevW = w;
-                if (totalLen > 0.0 && dists[k] >= emergeStart) {
-                    emergent[c] = true;
-                }
             }
-            int endCell = cells[endIdx];
-            end[endCell] = true;
-            if (plainsEnd) {
-                endLake[endCell] = true;
-            }
+            end[cells[endIdx]] = true;
+            // No end lake: the river's destination is the OCEAN -- the sea water takes over at the terminus.
         }
     }
 
