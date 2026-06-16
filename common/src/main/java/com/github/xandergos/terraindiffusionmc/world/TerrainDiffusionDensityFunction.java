@@ -47,8 +47,15 @@ public class TerrainDiffusionDensityFunction implements DensityFunction {
         int localX = Math.max(0, Math.min(data.width  - 1, x - blockStartX));
         int localZ = Math.max(0, Math.min(data.height - 1, z - blockStartZ));
 
-        int targetHeight = HeightConverter.convertToMinecraftHeight(data.heightmap[localZ][localX]);
+        int targetHeight = terrainTargetHeight(data, localX, localZ);
         return terrainSignedDensity(targetHeight, y);
+    }
+
+    private static int terrainTargetHeight(HeightmapData data, int localX, int localZ) {
+        int targetHeight = HeightConverter.convertToMinecraftHeight(data.heightmap[localZ][localX]);
+        TerrainDiffusionRiverModel.WaterColumn column = TerrainDiffusionRiverModel.waterColumn(
+                data, localX, localZ, Integer.MIN_VALUE / 4, Integer.MAX_VALUE / 4);
+        return column != null ? column.targetBedY : targetHeight;
     }
 
     private static double terrainSignedDensity(int targetHeight, int y) {
@@ -112,8 +119,7 @@ public class TerrainDiffusionDensityFunction implements DensityFunction {
             int localX = Math.max(0, Math.min(data.width  - 1, x - ctx.blockStartX));
             int localZ = Math.max(0, Math.min(data.height - 1, z - ctx.blockStartZ));
 
-            int targetHeight = HeightConverter
-                .convertToMinecraftHeight(data.heightmap[localZ][localX]);
+            int targetHeight = terrainTargetHeight(data, localX, localZ);
             densities[i] = terrainSignedDensity(targetHeight, y);
         }
     }

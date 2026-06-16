@@ -21,6 +21,9 @@ public final class TerrainDiffusionRiverModel {
     /** Extra vertical biome margin above the water surface for banks, fog/color sampling and quart cells. */
     private static final int BIOME_MARGIN_ABOVE_SURFACE = 7;
 
+    /** Drop routed river and lake beds/surfaces by exactly one Minecraft block for better terrain integration. */
+    public static final int RIVER_LAKE_VERTICAL_INSET_BLOCKS = 1;
+
     private TerrainDiffusionRiverModel() {
     }
 
@@ -63,16 +66,20 @@ public final class TerrainDiffusionRiverModel {
             return null;
         }
 
-        int carvedBedY = HeightConverter.convertToMinecraftHeight(data.heightmap[localZ][localX]);
-        int waterSurfaceY = HeightConverter.convertToMinecraftHeight(surfaceMeters);
+        int baseCarvedBedY = HeightConverter.convertToMinecraftHeight(data.heightmap[localZ][localX]);
+        int baseWaterSurfaceY = HeightConverter.convertToMinecraftHeight(surfaceMeters);
 
         // Use the same depth rule as the visual mask: a tiny rill remains shallow,
         // a high-accumulation trunk river gets a deeper water column.
         int minWaterDepth = 1 + Math.min(6, waterMask / 42);
-        int targetBedY = Math.min(carvedBedY, waterSurfaceY - minWaterDepth);
-        if (waterSurfaceY <= targetBedY) {
-            waterSurfaceY = targetBedY + 1;
+        int baseTargetBedY = Math.min(baseCarvedBedY, baseWaterSurfaceY - minWaterDepth);
+        if (baseWaterSurfaceY <= baseTargetBedY) {
+            baseWaterSurfaceY = baseTargetBedY + 1;
         }
+
+        int carvedBedY = baseCarvedBedY - RIVER_LAKE_VERTICAL_INSET_BLOCKS;
+        int waterSurfaceY = baseWaterSurfaceY - RIVER_LAKE_VERTICAL_INSET_BLOCKS;
+        int targetBedY = baseTargetBedY - RIVER_LAKE_VERTICAL_INSET_BLOCKS;
 
         int fillMinY = Math.max(minBuildY, targetBedY + 1);
         int fillMaxY = Math.min(maxBuildYInclusive, waterSurfaceY);
