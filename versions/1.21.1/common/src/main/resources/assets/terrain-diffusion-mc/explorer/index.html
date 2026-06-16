@@ -625,7 +625,7 @@
         <button class="pan-btn btn-up"    id="detail-up">↑</button>
         <button class="pan-btn btn-left"  id="detail-left">←</button>
         <div class="map-container" id="detail-container">
-          <canvas id="detail-img" class="map-img" style="display:none"></canvas>
+          <img id="detail-img" class="map-img" style="display:none" draggable="false" alt="Detail map">
           <div class="spinner" id="detail-spinner"></div>
           <div class="map-placeholder" id="detail-placeholder">Click coarse map to generate</div>
         </div>
@@ -806,13 +806,15 @@
 
   function showDetailCoords(row, col) {
     const { detailCI: ci, detailCJ: cj, detailPanI: pi, detailPanJ: pj, detailRaw } = state;
-    if (ci === null || !detailRaw) return;
+    if (ci === null) return;
     _lastDetailClick = { row, col };
     const scale = state.coordScale;
+    const h = detailRaw ? detailRaw.h : DETAIL_SIZE;
+    const w = detailRaw ? detailRaw.w : DETAIL_SIZE;
     const centerI = ci * 256 + pi;
     const centerJ = cj * 256 + pj;
-    const i1x = centerI - detailRaw.h / 2 + row;
-    const j1x = centerJ - detailRaw.w / 2 + col;
+    const i1x = centerI - h / 2 + row;
+    const j1x = centerJ - w / 2 + col;
     const mcX = Math.round(j1x * scale);
     const mcZ = Math.round(i1x * scale);
     const tp = `/tp ${mcX} ~ ${mcZ}`;
@@ -856,10 +858,7 @@
     detailImg.onerror = null;
     if (detailObjectUrl) URL.revokeObjectURL(detailObjectUrl);
     detailObjectUrl = null;
-    const ctx = detailImg.getContext ? detailImg.getContext('2d') : null;
-    if (ctx) ctx.clearRect(0, 0, detailImg.width || 0, detailImg.height || 0);
-    detailImg.width = 0;
-    detailImg.height = 0;
+    detailImg.removeAttribute('src');
     detailImg.style.display = 'none';
   }
 
@@ -1117,8 +1116,8 @@
     };
     state.detailRaw = null;
     if (activeDetailRawController) activeDetailRawController.abort();
+    activeDetailRawController = null;
     if (activeDetailImageController) activeDetailImageController.abort();
-    activeDetailImageController = null;
     clearDetailImage();
 
     detailImg.dataset.req = String(req);
@@ -1127,7 +1126,42 @@
     detailPlaceholder.style.display = 'none';
     detailInfo.textContent = `ci=${params.ci}, cj=${params.cj} | pan=(${params.pi},${params.pj})`;
 
-    loadDetailRaw(req, params);
+    loadDetailImage(req, params);
+  }
+
+  async function loadDetailImage(req, params) {
+    if (state.detailCI === null || req !== detailRequestSeq) return;
+    const { ci, cj, pi, pj, seed } = params;
+    const controller = new AbortController();
+    activeDetailImageController = controller;
+    try {
+      const res = await fetch(`/api/detail.png?ci=${ci}&cj=${cj}&detail_size=${DETAIL_SIZE}&pan_i=${pi}&pan_j=${pj}&mode=${state.detailMode}&_s=${seed}&_req=${req}`, { signal: controller.signal, cache: 'no-store' });
+      if (!res.ok || req !== detailRequestSeq || activeDetailImageController !== controller) return;
+      const blob = await res.blob();
+      if (req !== detailRequestSeq || activeDetailImageController !== controller) return;
+      const url = URL.createObjectURL(blob);
+      detailObjectUrl = url;
+      detailImg.onload = () => {
+        if (req !== detailRequestSeq || activeDetailImageController !== controller) return;
+        detailImg.style.display = 'block';
+        detailImg.classList.remove('loading');
+        detailSpinner.classList.remove('active');
+        detailPlaceholder.style.display = 'none';
+      };
+      detailImg.onerror = () => {
+        if (req !== detailRequestSeq || activeDetailImageController !== controller) return;
+        detailImg.classList.remove('loading');
+        detailSpinner.classList.remove('active');
+        statusBar.textContent = 'Error decoding detail map';
+      };
+      detailImg.src = url;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (req !== detailRequestSeq || activeDetailImageController !== controller) return;
+      detailImg.classList.remove('loading');
+      detailSpinner.classList.remove('active');
+      statusBar.textContent = 'Error loading detail map';
+    }
   }
 
   async function loadDetailRaw(req, params) {
@@ -1334,8 +1368,8 @@
   detailImg.addEventListener('mouseleave', hideTooltip);
 
   detailImg.addEventListener('click', (e) => {
-    if (!state.detailRaw) return;
-    const { h, w } = state.detailRaw;
+    const h = state.detailRaw ? state.detailRaw.h : DETAIL_SIZE;
+    const w = state.detailRaw ? state.detailRaw.w : DETAIL_SIZE;
     const rect = detailImg.getBoundingClientRect();
     const col = Math.floor((e.clientX - rect.left) / rect.width  * w);
     const row = Math.floor((e.clientY - rect.top)  / rect.height * h);

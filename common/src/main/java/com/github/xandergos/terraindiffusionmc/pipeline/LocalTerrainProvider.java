@@ -91,7 +91,7 @@ public final class LocalTerrainProvider {
         }
     }
 
-    private static record CacheKey(int i1, int j1, int i2, int j2) {}
+    private static record CacheKey(int scale, int i1, int j1, int i2, int j2) {}
     private static record CacheEntry(HeightmapData data, AtomicLong lastAccessed, long bytes) {}
 
     private static final int MAX_CACHE_ENTRIES = TerrainDiffusionConfig.terrainRegionCacheMaxEntries();
@@ -194,27 +194,40 @@ public final class LocalTerrainProvider {
     /**
      * Explorer-facing terrain at the same block scale as Minecraft generation.
      *
-     * <p>The input coordinates are still native explorer coordinates, but the returned data is sampled
-     * from the exact tile cache used by the in-game density function and river placer. This prevents the
-     * explorer from showing a hydrology pass computed over a different raster/window than the world.</p>
+     * <p>The input coordinates are native explorer coordinates. For scale &gt; 1 the method builds
+     * one full final-resolution block window and downsamples it for display, instead of stitching
+     * cached chunk rasters together.</p>
      */
     public static RiverTerrainData getWorldRiverTerrainData(int i1, int j1, int i2, int j2, boolean withBiomes) throws Exception {
         int scale = Math.max(1, WorldScaleManager.getCurrentScale());
         int H = i2 - i1, W = j2 - j1;
-        int blockI1 = i1 * scale;
-        int blockJ1 = j1 * scale;
-        int blockI2 = i2 * scale;
-        int blockJ2 = j2 * scale;
-
-        HeightmapData blockData = getInstance().fetchHeightmap(blockI1, blockJ1, blockI2, blockJ2);
-        float[] climate = null;
-        try {
-            float[][] nativeData = getPipelineData(i1, j1, i2, j2, true);
-            climate = nativeData != null ? nativeData[1] : null;
-        } catch (Exception ignored) {
-            climate = null;
+        if (H <= 0 || W <= 0) {
+            return new RiverTerrainData(new float[0], null, withBiomes ? new short[0] : null,
+                    new byte[0], new float[0], 0, 0);
         }
-        return downsampleBlockTerrain(blockData, climate, H, W, scale, withBiomes);
+
+        return submitToInferenceThread(() -> {
+            LocalTerrainProvider provider = getInstance();
+            if (scale <= 1) {
+                return provider.buildNativeRiverTerrainData(i1, j1, i2, j2, withBiomes);
+            }
+
+            int blockI1 = i1 * scale;
+            int blockJ1 = j1 * scale;
+            int blockI2 = i2 * scale;
+            int blockJ2 = j2 * scale;
+
+            /*
+             * Explorer preview must not be stitched from cached chunk tiles.  When the browser was
+             * rasterising /api/detail_raw, it made stale or lower-detail tiles painfully visible as
+             * rectangular "coarse map" patches.  The preview now renders one authoritative window,
+             * through the same final river pipeline, then downsamples that full-resolution block
+             * window back to native pixels for display.
+             */
+            RiverTerrainData blockData = provider.buildUpsampledRiverTerrainData(
+                    blockI1, blockJ1, blockI2, blockJ2, scale, withBiomes);
+            return downsampleBlockTerrain(blockData, H, W, scale, withBiomes);
+        });
     }
 
     /**
@@ -249,159 +262,74 @@ public final class LocalTerrainProvider {
      * If the caller is the server or a chunk worker, the game will stall until this returns.
      */
     public HeightmapData fetchHeightmap(int i1, int j1, int i2, int j2) {
-        int tileSize = TerrainDiffusionConfig.tileSize();
-        if (isAlignedTile(i1, j1, i2, j2, tileSize)) {
-            return fetchAlignedHeightmapTile(i1, j1, tileSize);
-        }
-        return fetchHeightmapTiled(i1, j1, i2, j2, tileSize);
+        return fetchHeightmapAtScale(i1, j1, i2, j2, Math.max(1, WorldScaleManager.getCurrentScale()));
     }
 
-    private HeightmapData fetchAlignedHeightmapTile(int i1, int j1, int tileSize) {
-        CacheKey tileKey = new CacheKey(i1, j1, i1 + tileSize, j1 + tileSize);
-        CacheEntry cached = CACHE.get(tileKey);
-        if (cached != null) {
-            cached.lastAccessed.set(CACHE_CLOCK.incrementAndGet());
-            return cached.data;
-        }
-
-        int hydroSize = hydrologyCoreSize(tileSize);
-        int coreI1 = Math.floorDiv(i1, hydroSize) * hydroSize;
-        int coreJ1 = Math.floorDiv(j1, hydroSize) * hydroSize;
-        CacheKey coreKey = new CacheKey(coreI1, coreJ1, coreI1 + hydroSize, coreJ1 + hydroSize);
-        HeightmapData core = fetchGeneratedHeightmap(coreKey, coreI1, coreJ1, coreI1 + hydroSize, coreJ1 + hydroSize);
-        HeightmapData tile = cropHeightmapData(core, i1 - coreI1, j1 - coreJ1, tileSize, tileSize);
-        cacheHeightmap(tileKey, tile);
-        return tile;
-    }
-
-    private HeightmapData fetchHeightmapTiled(int i1, int j1, int i2, int j2, int tileSize) {
-        int H = i2 - i1, W = j2 - j1;
-        if (H <= 0 || W <= 0) {
-            return new HeightmapData(new short[0][0], new short[0][0], new short[0][0], new short[0][0], 0, 0);
-        }
-
-        short[][] heightmap = new short[H][W];
-        short[][] biomeIndexes = new short[H][W];
-        short[][] riverWater = new short[H][W];
-        short[][] riverWaterSurface = new short[H][W];
-        for (int r = 0; r < H; r++) {
-            for (int c = 0; c < W; c++) {
-                riverWaterSurface[r][c] = Short.MIN_VALUE;
-            }
-        }
-
-        int tileI0 = Math.floorDiv(i1, tileSize) * tileSize;
-        int tileJ0 = Math.floorDiv(j1, tileSize) * tileSize;
-        for (int ti = tileI0; ti < i2; ti += tileSize) {
-            for (int tj = tileJ0; tj < j2; tj += tileSize) {
-                HeightmapData tile = fetchAlignedHeightmapTile(ti, tj, tileSize);
-                int srcR0 = Math.max(0, i1 - ti);
-                int srcC0 = Math.max(0, j1 - tj);
-                int dstR0 = Math.max(0, ti - i1);
-                int dstC0 = Math.max(0, tj - j1);
-                int copyH = Math.min(tileSize - srcR0, H - dstR0);
-                int copyW = Math.min(tileSize - srcC0, W - dstC0);
-                copyHeightmapWindow(tile, srcR0, srcC0, heightmap, biomeIndexes, riverWater, riverWaterSurface, dstR0, dstC0, copyH, copyW);
-            }
-        }
-        return new HeightmapData(heightmap, biomeIndexes, riverWater, riverWaterSurface, W, H);
-    }
-
-    private static boolean isAlignedTile(int i1, int j1, int i2, int j2, int tileSize) {
-        return i2 - i1 == tileSize
-                && j2 - j1 == tileSize
-                && Math.floorMod(i1, tileSize) == 0
-                && Math.floorMod(j1, tileSize) == 0;
-    }
-
-    private static int hydrologyCoreSize(int tileSize) {
-        int core = Math.max(1024, tileSize * 4);
-        return Integer.highestOneBit(core);
-    }
-
-    private HeightmapData fetchGeneratedHeightmap(CacheKey key, int i1, int j1, int i2, int j2) {
+    private HeightmapData fetchHeightmapAtScale(int i1, int j1, int i2, int j2, int scale) {
+        /*
+         * Keep the in-game terrain cache keyed by the exact final block window.
+         * Do not satisfy a chunk request by cropping a larger hydrology/core raster: that extra
+         * indirection made the final world vulnerable to mixed-detail rectangular patches whenever
+         * requests arrived in a different order from the explorer/chunk generator.
+         */
+        CacheKey key = new CacheKey(scale, i1, j1, i2, j2);
         CacheEntry cached = CACHE.get(key);
         if (cached != null) {
             cached.lastAccessed.set(CACHE_CLOCK.incrementAndGet());
             return cached.data;
         }
-        return this.genHeightmap(key, i1, j1, i2, j2);
+        return this.genHeightmap(key, i1, j1, i2, j2, scale);
     }
 
-    private static HeightmapData cropHeightmapData(HeightmapData src, int row0, int col0, int H, int W) {
-        short[][] heightmap = new short[H][W];
-        short[][] biomeIndexes = new short[H][W];
-        short[][] riverWater = src.riverWater != null ? new short[H][W] : null;
-        short[][] riverWaterSurface = src.riverWaterSurface != null ? new short[H][W] : null;
-        for (int r = 0; r < H; r++) {
-            int sr = Math.max(0, Math.min(src.height - 1, row0 + r));
-            System.arraycopy(src.heightmap[sr], col0, heightmap[r], 0, W);
-            if (src.biomeIndexes != null) {
-                System.arraycopy(src.biomeIndexes[sr], col0, biomeIndexes[r], 0, W);
-            }
-            if (riverWater != null) {
-                System.arraycopy(src.riverWater[sr], col0, riverWater[r], 0, W);
-            }
-            if (riverWaterSurface != null) {
-                System.arraycopy(src.riverWaterSurface[sr], col0, riverWaterSurface[r], 0, W);
-            }
-        }
-        return new HeightmapData(heightmap, biomeIndexes, riverWater, riverWaterSurface, W, H);
-    }
-
-    private static void copyHeightmapWindow(HeightmapData src, int srcR0, int srcC0,
-                                            short[][] heightmap, short[][] biomeIndexes,
-                                            short[][] riverWater, short[][] riverWaterSurface,
-                                            int dstR0, int dstC0, int copyH, int copyW) {
-        if (copyH <= 0 || copyW <= 0) return;
-        for (int r = 0; r < copyH; r++) {
-            System.arraycopy(src.heightmap[srcR0 + r], srcC0, heightmap[dstR0 + r], dstC0, copyW);
-            if (src.biomeIndexes != null) {
-                System.arraycopy(src.biomeIndexes[srcR0 + r], srcC0, biomeIndexes[dstR0 + r], dstC0, copyW);
-            }
-            if (src.riverWater != null) {
-                System.arraycopy(src.riverWater[srcR0 + r], srcC0, riverWater[dstR0 + r], dstC0, copyW);
-            }
-            if (src.riverWaterSurface != null) {
-                System.arraycopy(src.riverWaterSurface[srcR0 + r], srcC0, riverWaterSurface[dstR0 + r], dstC0, copyW);
-            }
-        }
-    }
-
-    private static RiverTerrainData downsampleBlockTerrain(HeightmapData blockData, float[] climate, int H, int W, int scale, boolean withBiomes) {
+    private static RiverTerrainData downsampleBlockTerrain(RiverTerrainData blockData, int H, int W, int scale, boolean withBiomes) {
         float[] elevation = new float[H * W];
         short[] biomes = withBiomes ? new short[H * W] : null;
         byte[] waterMask = new byte[H * W];
         float[] waterSurface = new float[H * W];
         for (int idx = 0; idx < waterSurface.length; idx++) waterSurface[idx] = Float.NaN;
 
+        int blockPlane = blockData.width * blockData.height;
+        int climateChannels = blockData.climate != null && blockPlane > 0 ? blockData.climate.length / blockPlane : 0;
+        float[] climate = climateChannels > 0 ? new float[climateChannels * H * W] : null;
+
         for (int r = 0; r < H; r++) {
             for (int c = 0; c < W; c++) {
                 int idx = r * W + c;
                 int centerR = Math.min(blockData.height - 1, r * scale + scale / 2);
                 int centerC = Math.min(blockData.width - 1, c * scale + scale / 2);
-                elevation[idx] = blockData.heightmap[centerR][centerC];
+                int centerIdx = centerR * blockData.width + centerC;
+
+                elevation[idx] = blockData.elevation[centerIdx];
                 if (biomes != null && blockData.biomeIndexes != null) {
-                    biomes[idx] = blockData.biomeIndexes[centerR][centerC];
+                    biomes[idx] = blockData.biomeIndexes[centerIdx];
+                }
+                if (climate != null) {
+                    for (int ch = 0; ch < climateChannels; ch++) {
+                        climate[ch * H * W + idx] = blockData.climate[ch * blockPlane + centerIdx];
+                    }
                 }
 
                 int maxWater = 0;
-                int maxSurface = Short.MIN_VALUE;
-                if (blockData.riverWater != null) {
+                float maxSurface = Float.NaN;
+                if (blockData.waterMask != null) {
                     int r1 = Math.min(blockData.height, r * scale + scale);
                     int c1 = Math.min(blockData.width, c * scale + scale);
                     for (int br = r * scale; br < r1; br++) {
                         for (int bc = c * scale; bc < c1; bc++) {
-                            int wv = blockData.riverWater[br][bc] & 0xFFFF;
+                            int blockIdx = br * blockData.width + bc;
+                            int wv = blockData.waterMask[blockIdx] & 0xFF;
                             if (wv > maxWater) maxWater = wv;
-                            if (blockData.riverWaterSurface != null && blockData.riverWaterSurface[br][bc] != Short.MIN_VALUE) {
-                                maxSurface = Math.max(maxSurface, blockData.riverWaterSurface[br][bc]);
+                            if (blockData.waterSurface != null) {
+                                float surface = blockData.waterSurface[blockIdx];
+                                if (!Float.isNaN(surface) && (Float.isNaN(maxSurface) || surface > maxSurface)) {
+                                    maxSurface = surface;
+                                }
                             }
                         }
                     }
                 }
                 waterMask[idx] = (byte) Math.max(0, Math.min(255, maxWater));
-                if (maxSurface != Short.MIN_VALUE) {
+                if (!Float.isNaN(maxSurface)) {
                     waterSurface[idx] = maxSurface;
                 }
             }
@@ -409,8 +337,7 @@ public final class LocalTerrainProvider {
         return new RiverTerrainData(elevation, climate, biomes, waterMask, waterSurface, W, H);
     }
 
-    private HeightmapData genHeightmap(CacheKey key, int i1, int j1, int i2, int j2) {
-        int scale = WorldScaleManager.getCurrentScale();
+    private HeightmapData genHeightmap(CacheKey key, int i1, int j1, int i2, int j2, int scale) {
         FutureTask<HeightmapData> task = new FutureTask<>(() -> {
             long computedWindowCountBefore = pipeline.getTotalComputedWindowCount();
             HeightmapData data = scale <= 1
@@ -429,14 +356,14 @@ public final class LocalTerrainProvider {
             return data;
         });
         Future<HeightmapData> existing = PENDING.putIfAbsent(key, task);
-        FutureTask<HeightmapData> toRun = (existing == null) ? task : (FutureTask<HeightmapData>) existing;
+        Future<HeightmapData> toRun = (existing == null) ? task : existing;
         if (existing == null) {
             int regionWidth = j2 - j1;
             int regionHeight = i2 - i1;
             LOG.info(
                     "Terrain Diffusion ({}) uncached region requested: ({}, {})-({}, {}) size {}x{}",
                     OnnxModel.getResolvedInferenceProvider(), j1, i1, j2, i2, regionWidth, regionHeight);
-            INFERENCE_EXECUTOR.submit(toRun);
+            INFERENCE_EXECUTOR.submit(task);
         }
         try {
             return toRun.get();

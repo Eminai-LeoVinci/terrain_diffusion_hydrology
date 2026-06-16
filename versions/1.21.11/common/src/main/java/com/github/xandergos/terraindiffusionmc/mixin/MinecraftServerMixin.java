@@ -1,5 +1,6 @@
 package com.github.xandergos.terraindiffusionmc.mixin;
 
+import com.github.xandergos.terraindiffusionmc.TerrainDiffusionLifecycle;
 import com.github.xandergos.terraindiffusionmc.pipeline.SpawnSelector;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
@@ -24,6 +25,7 @@ public class MinecraftServerMixin {
             return;
         }
 
+        TerrainDiffusionLifecycle.onWorldLoad(world);
         BlockPos spawnPos = SpawnSelector.findSpawnBlockPos();
         worldProperties.setSpawn(LevelData.RespawnData.of(Level.OVERWORLD, spawnPos, 0f, 0f));
         ci.cancel();
