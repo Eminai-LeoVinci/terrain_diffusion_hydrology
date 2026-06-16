@@ -21,8 +21,8 @@ public final class TerrainDiffusionRiverModel {
     /** Extra vertical biome margin above the water surface for banks, fog/color sampling and quart cells. */
     private static final int BIOME_MARGIN_ABOVE_SURFACE = 7;
 
-    /** Drop routed river and lake beds/surfaces by exactly one Minecraft block for better terrain integration. */
-    public static final int RIVER_LAKE_VERTICAL_INSET_BLOCKS = 1;
+    /** Drop routed river and lake beds/surfaces by two Minecraft blocks for stronger terrain integration. */
+    public static final int RIVER_LAKE_VERTICAL_INSET_BLOCKS = 2;
 
     private TerrainDiffusionRiverModel() {
     }
@@ -66,20 +66,17 @@ public final class TerrainDiffusionRiverModel {
             return null;
         }
 
-        int baseCarvedBedY = HeightConverter.convertToMinecraftHeight(data.heightmap[localZ][localX]);
-        int baseWaterSurfaceY = HeightConverter.convertToMinecraftHeight(surfaceMeters);
-
-        // Use the same depth rule as the visual mask: a tiny rill remains shallow,
-        // a high-accumulation trunk river gets a deeper water column.
-        int minWaterDepth = 1 + Math.min(6, waterMask / 42);
-        int baseTargetBedY = Math.min(baseCarvedBedY, baseWaterSurfaceY - minWaterDepth);
-        if (baseWaterSurfaceY <= baseTargetBedY) {
-            baseWaterSurfaceY = baseTargetBedY + 1;
+        RawWaterGeometry raw = rawWaterGeometry(data, localX, localZ);
+        if (raw == null) {
+            return null;
         }
 
-        int carvedBedY = baseCarvedBedY - RIVER_LAKE_VERTICAL_INSET_BLOCKS;
-        int waterSurfaceY = baseWaterSurfaceY - RIVER_LAKE_VERTICAL_INSET_BLOCKS;
-        int targetBedY = baseTargetBedY - RIVER_LAKE_VERTICAL_INSET_BLOCKS;
+        int carvedBedY = raw.carvedBedY - RIVER_LAKE_VERTICAL_INSET_BLOCKS;
+        int waterSurfaceY = raw.waterSurfaceY - RIVER_LAKE_VERTICAL_INSET_BLOCKS;
+        int targetBedY = smoothedTargetBedY(data, localX, localZ, raw) - RIVER_LAKE_VERTICAL_INSET_BLOCKS;
+        if (waterSurfaceY <= targetBedY) {
+            targetBedY = waterSurfaceY - 1;
+        }
 
         int fillMinY = Math.max(minBuildY, targetBedY + 1);
         int fillMaxY = Math.min(maxBuildYInclusive, waterSurfaceY);
@@ -90,6 +87,58 @@ public final class TerrainDiffusionRiverModel {
         int biomeMinY = targetBedY - BIOME_MARGIN_BELOW_BED;
         int biomeMaxY = waterSurfaceY + BIOME_MARGIN_ABOVE_SURFACE;
         return new WaterColumn(waterMask, targetBedY, carvedBedY, waterSurfaceY, fillMinY, fillMaxY, biomeMinY, biomeMaxY);
+    }
+
+
+    private static RawWaterGeometry rawWaterGeometry(HeightmapData data, int localX, int localZ) {
+        int waterMask = rawRiverMask(data, localX, localZ);
+        if (waterMask < MIN_RIVER_MASK) {
+            return null;
+        }
+
+        short surfaceMeters = rawWaterSurfaceMeters(data, localX, localZ);
+        if (surfaceMeters == Short.MIN_VALUE) {
+            return null;
+        }
+
+        int baseCarvedBedY = HeightConverter.convertToMinecraftHeight(data.heightmap[localZ][localX]);
+        int baseWaterSurfaceY = HeightConverter.convertToMinecraftHeight(surfaceMeters);
+
+        // Use the same depth rule as the visual mask, but bias upward from the old 1-block
+        // rill.  Narrow streams get a real navigable slot instead of intermittent puddles;
+        // high-accumulation trunks still deepen progressively downstream.
+        int minWaterDepth = 2 + Math.min(7, waterMask / 36);
+        int baseTargetBedY = Math.min(baseCarvedBedY, baseWaterSurfaceY - minWaterDepth);
+        if (baseWaterSurfaceY <= baseTargetBedY) {
+            baseWaterSurfaceY = baseTargetBedY + 1;
+        }
+        return new RawWaterGeometry(waterMask, baseTargetBedY, baseCarvedBedY, baseWaterSurfaceY, minWaterDepth);
+    }
+
+    private static int smoothedTargetBedY(HeightmapData data, int localX, int localZ, RawWaterGeometry center) {
+        int radius = center.waterMask >= 190 ? 3 : center.waterMask >= 80 ? 2 : 1;
+        double weightedSum = center.targetBedY * 4.0;
+        double weightSum = 4.0;
+
+        for (int dz = -radius; dz <= radius; dz++) {
+            int z = localZ + dz;
+            if (z < 0 || z >= data.height) continue;
+            for (int dx = -radius; dx <= radius; dx++) {
+                int x = localX + dx;
+                if (x < 0 || x >= data.width || (dx == 0 && dz == 0)) continue;
+                RawWaterGeometry neighbour = rawWaterGeometry(data, x, z);
+                if (neighbour == null) continue;
+                double distance = Math.sqrt(dx * dx + dz * dz);
+                if (distance > radius + 0.25) continue;
+                double w = (1.0 / (1.0 + distance)) * (0.35 + 0.65 * Math.min(1.0, neighbour.waterMask / 255.0));
+                weightedSum += neighbour.targetBedY * w;
+                weightSum += w;
+            }
+        }
+
+        int averaged = (int) Math.round(weightedSum / Math.max(0.0001, weightSum));
+        int blended = (int) Math.round(center.targetBedY * 0.45 + averaged * 0.55);
+        return Math.min(blended, center.waterSurfaceY - center.minWaterDepth);
     }
 
     private static int rawRiverMask(HeightmapData data, int localX, int localZ) {
@@ -123,6 +172,22 @@ public final class TerrainDiffusionRiverModel {
                     TerrainBiomeCatalog.FROZEN_RIVER -> true;
             default -> false;
         };
+    }
+
+    private static final class RawWaterGeometry {
+        final int waterMask;
+        final int targetBedY;
+        final int carvedBedY;
+        final int waterSurfaceY;
+        final int minWaterDepth;
+
+        RawWaterGeometry(int waterMask, int targetBedY, int carvedBedY, int waterSurfaceY, int minWaterDepth) {
+            this.waterMask = waterMask;
+            this.targetBedY = targetBedY;
+            this.carvedBedY = carvedBedY;
+            this.waterSurfaceY = waterSurfaceY;
+            this.minWaterDepth = minWaterDepth;
+        }
     }
 
     public static final class WaterColumn {
