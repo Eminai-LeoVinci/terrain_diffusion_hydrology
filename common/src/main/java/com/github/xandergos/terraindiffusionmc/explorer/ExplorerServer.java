@@ -344,7 +344,7 @@ public final class ExplorerServer {
 
             int H = detailSize, W = detailSize;
 
-            LocalTerrainProvider.RiverTerrainData riverData = LocalTerrainProvider.getRiverTerrainData(
+            LocalTerrainProvider.RiverTerrainData riverData = LocalTerrainProvider.getWorldRiverTerrainData(
                     centerI - half, centerJ - half, centerI + half, centerJ + half, true);
             float[] elevFlat = riverData.elevation;
             float[] climate = riverData.climate;
@@ -413,7 +413,7 @@ public final class ExplorerServer {
             int half    = detailSize / 2;
             int H = detailSize, W = detailSize;
 
-            LocalTerrainProvider.RiverTerrainData riverData = LocalTerrainProvider.getRiverTerrainData(
+            LocalTerrainProvider.RiverTerrainData riverData = LocalTerrainProvider.getWorldRiverTerrainData(
                     centerI - half, centerJ - half, centerI + half, centerJ + half, true);
             float[] elevFlat = riverData.elevation;
             float[] climate  = riverData.climate;

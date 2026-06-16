@@ -34,9 +34,14 @@ public final class FluvialRiverNetwork {
      * Padding used by callers that want a central crop without obvious drainage cut-offs at tile borders.
      */
     public static int analysisPaddingPixels(float pixelSizeM) {
-        float meters = Math.max(768.0f, pixelSizeM * 10.0f);
+        // River routing is very sensitive to artificial analysis borders. Keep a much larger
+        // hydrological apron than the terrain tile itself so tributaries, spillways and lake
+        // outlets are decided from the surrounding catchment instead of terminating at chunk
+        // or tile edges. The value is still clamped so an accidental tiny pixel size does not
+        // allocate an absurd raster.
+        float meters = Math.max(4096.0f, pixelSizeM * 512.0f);
         int pad = (int) Math.ceil(meters / Math.max(1.0f, pixelSizeM));
-        return Math.max(48, Math.min(192, pad));
+        return Math.max(256, Math.min(768, pad));
     }
 
     public static RiverResult build(int i0, int j0, float[] elevation, float[] climate, int height, int width, float pixelSizeM) {
@@ -211,13 +216,13 @@ public final class FluvialRiverNetwork {
             float slope = slopeToDownstream(idx, down, filledSurface, width, pixelSizeM);
             float power = flow * (float) Math.sqrt(Math.max(0.0002f, slope));
             float normalized = clamp01((flow - RILL_FLOW) / (MIN_VISIBLE_FLOW * 18.0f));
-            float channelWidthM = 1.2f + 10.5f * (float) Math.pow(Math.max(0.0f, flow), 0.42)
-                    + 36.0f * (float) Math.pow(Math.max(0.0f, power), 0.30);
+            float channelWidthM = 1.6f + 12.5f * (float) Math.pow(Math.max(0.0f, flow), 0.42)
+                    + 44.0f * (float) Math.pow(Math.max(0.0f, power), 0.30);
             float radiusPx = Math.max(0.42f, channelWidthM / Math.max(1.0f, pixelSizeM) * 0.5f);
             radiusPx = Math.min(MAX_CHANNEL_RADIUS_PX, radiusPx);
-            float depthM = 0.55f + 4.6f * (float) Math.pow(Math.max(0.0f, flow), 0.34)
-                    + 3.0f * clamp01(slope * 350.0f);
-            depthM = Math.min(38.0f, depthM);
+            float depthM = 1.15f + 6.4f * (float) Math.pow(Math.max(0.0f, flow), 0.34)
+                    + 4.5f * clamp01(slope * 350.0f);
+            depthM = Math.min(48.0f, depthM);
             stampChannel(idx, filledSurface[idx], depthM, radiusPx, normalized, adjusted, river, waterSurface, height, width);
         }
     }
@@ -246,8 +251,10 @@ public final class FluvialRiverNetwork {
                 float crossSection = x * x * (3.0f - 2.0f * x);
                 float localBed = adjusted[idx] + (targetBed - adjusted[idx]) * crossSection;
                 adjusted[idx] = Math.min(adjusted[idx], localBed);
-                river[idx] = Math.max(river[idx], Math.max(0.18f, normalizedFlow) * crossSection);
-                if (Float.isNaN(waterSurface[idx]) || surface > waterSurface[idx]) waterSurface[idx] = surface;
+                if (crossSection >= 0.12f) {
+                    river[idx] = Math.max(river[idx], Math.max(0.18f, normalizedFlow) * crossSection);
+                    if (Float.isNaN(waterSurface[idx]) || surface > waterSurface[idx]) waterSurface[idx] = surface;
+                }
             }
         }
     }

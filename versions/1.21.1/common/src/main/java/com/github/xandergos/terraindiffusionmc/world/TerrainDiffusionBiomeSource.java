@@ -94,6 +94,7 @@ public class TerrainDiffusionBiomeSource extends BiomeSource {
 
         // x, y, z are in quart coordinates (block / 4)
         int blockX = QuartPos.toBlock(x);
+        int blockY = QuartPos.toBlock(y);
         int blockZ = QuartPos.toBlock(z);
 
         int tileSize = TerrainDiffusionConfig.tileSize();
@@ -108,10 +109,15 @@ public class TerrainDiffusionBiomeSource extends BiomeSource {
         int blockEndZ = blockStartZ + tileSize;
 
         HeightmapData data = LocalTerrainProvider.getInstance().fetchHeightmap(blockStartZ, blockStartX, blockEndZ, blockEndX);
-        if (data != null && data.biomeIndexes != null) {
+        if (data != null) {
             int localX = Math.max(0, Math.min(data.width  - 1, blockX - blockStartX));
             int localZ = Math.max(0, Math.min(data.height - 1, blockZ - blockStartZ));
-            Holder<Biome> entry = biomeIndexMap.get(data.biomeIndexes[localZ][localX]);
+            short baseBiomeIndex = TerrainBiomeCatalog.PLAINS;
+            if (data.biomeIndexes != null) {
+                baseBiomeIndex = data.biomeIndexes[localZ][localX];
+            }
+            short sampledBiomeIndex = TerrainDiffusionRiverModel.riverBiomeIndexFor(data, localX, localZ, blockY, baseBiomeIndex);
+            Holder<Biome> entry = biomeIndexMap.get(sampledBiomeIndex);
             if (entry != null) return entry;
         }
 
