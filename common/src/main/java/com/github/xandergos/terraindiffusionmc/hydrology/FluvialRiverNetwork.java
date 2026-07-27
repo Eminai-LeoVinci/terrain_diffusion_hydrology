@@ -18,7 +18,10 @@ public final class FluvialRiverNetwork {
     private static final float RILL_FLOW = 0.08f;
     private static final float LAKE_MIN_DEPTH_M = 0.75f;
     private static final float MAX_LAKE_CARVE_DEPTH_M = 22.0f;
-    private static final float MAX_CHANNEL_RADIUS_PX = 18.0f;
+    private static final float MIN_CHANNEL_RADIUS_PX = 0.78f;
+    private static final float MAX_CHANNEL_RADIUS_PX = 8.0f;
+    private static final float MAX_CHANNEL_DEPTH_M = 18.0f;
+    private static final float CHANNEL_SAMPLE_STEP_PX = 0.28f;
     private static final float EPS = 1e-5f;
 
     private static final int[] DR = {-1,-1,-1, 0,0, 1,1,1};
@@ -55,12 +58,14 @@ public final class FluvialRiverNetwork {
         float[] river = new float[n];
         float[] lake = new float[n];
         float[] waterSurface = new float[n];
+        float[] waterSurfacePriority = new float[n];
         Arrays.fill(waterSurface, Float.NaN);
 
-        carveLakes(elevation, flood.filledSurface, accumulation, adjustedElevation, lake, waterSurface, height, width);
+        carveLakes(elevation, flood.filledSurface, accumulation, adjustedElevation, lake,
+                waterSurface, waterSurfacePriority, height, width);
         carveChannels(elevation, flood.filledSurface, flood.downstream, accumulation, adjustedElevation, river,
-                waterSurface, height, width, pixelSizeM);
-        smoothChannelEdges(adjustedElevation, river, lake, height, width);
+                waterSurface, waterSurfacePriority, height, width, pixelSizeM);
+        softenChannelBanks(adjustedElevation, river, height, width);
 
         return new RiverResult(adjustedElevation, river, lake, waterSurface, height, width);
     }
@@ -251,7 +256,8 @@ public final class FluvialRiverNetwork {
     }
 
     private static void carveLakes(float[] elevation, float[] filledSurface, float[] accumulation,
-                                   float[] adjusted, float[] lake, float[] waterSurface, int height, int width) {
+                                   float[] adjusted, float[] lake, float[] waterSurface,
+                                   float[] waterSurfacePriority, int height, int width) {
         int n = height * width;
         for (int idx = 0; idx < n; idx++) {
             if (elevation[idx] <= SEA_LEVEL_METERS) continue;
@@ -263,6 +269,9 @@ public final class FluvialRiverNetwork {
             float visibleDepth = basinWater * (0.35f + 0.65f * flowGate);
             lake[idx] = Math.max(lake[idx], visibleDepth);
             waterSurface[idx] = filledSurface[idx];
+            // River stamps may connect to the outlet, but must not replace the stable
+            // basin level inside an actual lake cell.
+            waterSurfacePriority[idx] = 2.0f;
             float bedDepth = Math.min(MAX_LAKE_CARVE_DEPTH_M, 1.5f + visibleDepth * 0.65f);
             adjusted[idx] = Math.min(adjusted[idx], filledSurface[idx] - bedDepth);
         }
@@ -270,9 +279,17 @@ public final class FluvialRiverNetwork {
 
     private static void carveChannels(float[] elevation, float[] filledSurface, int[] downstream, float[] accumulation,
                                       float[] adjusted, float[] river, float[] waterSurface,
-                                      int height, int width, float pixelSizeM) {
+                                      float[] waterSurfacePriority, int height, int width, float pixelSizeM) {
         int n = height * width;
+        float[] radius = new float[n];
+        float[] depth = new float[n];
+        float[] normalizedFlow = new float[n];
+        float[] centerRow = new float[n];
+        float[] centerCol = new float[n];
+
         for (int idx = 0; idx < n; idx++) {
+            centerRow[idx] = idx / width;
+            centerCol[idx] = idx % width;
             if (elevation[idx] <= SEA_LEVEL_METERS) continue;
             float flow = accumulation[idx];
             if (flow < RILL_FLOW) continue;
@@ -280,14 +297,77 @@ public final class FluvialRiverNetwork {
             float slope = slopeToDownstream(idx, down, filledSurface, width, pixelSizeM);
             float power = flow * (float) Math.sqrt(Math.max(0.0002f, slope));
             float normalized = clamp01((flow - RILL_FLOW) / (MIN_VISIBLE_FLOW * 18.0f));
-            float channelWidthM = 1.2f + 10.5f * (float) Math.pow(Math.max(0.0f, flow), 0.42)
-                    + 36.0f * (float) Math.pow(Math.max(0.0f, power), 0.30);
-            float radiusPx = Math.max(0.42f, channelWidthM / Math.max(1.0f, pixelSizeM) * 0.5f);
-            radiusPx = Math.min(MAX_CHANNEL_RADIUS_PX, radiusPx);
-            float depthM = 0.55f + 4.6f * (float) Math.pow(Math.max(0.0f, flow), 0.34)
-                    + 3.0f * clamp01(slope * 350.0f);
-            depthM = Math.min(38.0f, depthM);
-            stampChannel(idx, filledSurface[idx], depthM, radiusPx, normalized, adjusted, river, waterSurface, height, width);
+            float channelWidthM = 3.5f + 7.0f * (float) Math.pow(Math.max(0.0f, flow), 0.38)
+                    + 18.0f * (float) Math.pow(Math.max(0.0f, power), 0.30);
+            radius[idx] = Math.min(MAX_CHANNEL_RADIUS_PX,
+                    Math.max(MIN_CHANNEL_RADIUS_PX,
+                            channelWidthM / Math.max(1.0f, pixelSizeM) * 0.5f));
+            depth[idx] = Math.min(MAX_CHANNEL_DEPTH_M,
+                    0.45f + 2.2f * (float) Math.pow(Math.max(0.0f, flow), 0.30)
+                            + 1.25f * clamp01(slope * 280.0f));
+            normalizedFlow[idx] = normalized;
+        }
+
+        smoothCenterlinePositions(downstream, accumulation, radius, centerRow, centerCol, height, width);
+
+        for (int idx = 0; idx < n; idx++) {
+            if (radius[idx] <= 0.0f) continue;
+            int down = downstream[idx];
+            boolean connectedDownstream = down >= 0 && down < n;
+            float endRow = connectedDownstream ? centerRow[down] : centerRow[idx];
+            float endCol = connectedDownstream ? centerCol[down] : centerCol[idx];
+            float endSurface = connectedDownstream ? filledSurface[down] : filledSurface[idx];
+            float endRadius = connectedDownstream && radius[down] > 0.0f ? radius[down] : radius[idx];
+            float endDepth = connectedDownstream && depth[down] > 0.0f ? depth[down] : depth[idx];
+            float endFlow = connectedDownstream && radius[down] > 0.0f
+                    ? normalizedFlow[down]
+                    : normalizedFlow[idx];
+            stampChannelSegment(
+                    centerRow[idx], centerCol[idx], endRow, endCol,
+                    filledSurface[idx], endSurface,
+                    depth[idx], endDepth, radius[idx], endRadius,
+                    normalizedFlow[idx], endFlow,
+                    adjusted, river, waterSurface, waterSurfacePriority, height, width);
+        }
+    }
+
+    /**
+     * Move drainage nodes slightly toward their dominant upstream/downstream tangent.
+     * Every tributary still joins the same shared node, but right-angle grid turns become rounded polylines.
+     */
+    private static void smoothCenterlinePositions(
+            int[] downstream,
+            float[] accumulation,
+            float[] radius,
+            float[] centerRow,
+            float[] centerCol,
+            int height,
+            int width) {
+        int n = height * width;
+        int[] dominantUpstream = new int[n];
+        Arrays.fill(dominantUpstream, -1);
+        for (int idx = 0; idx < n; idx++) {
+            if (radius[idx] <= 0.0f) continue;
+            int down = downstream[idx];
+            if (down < 0 || down >= n || radius[down] <= 0.0f) continue;
+            int current = dominantUpstream[down];
+            if (current < 0 || accumulation[idx] > accumulation[current]) {
+                dominantUpstream[down] = idx;
+            }
+        }
+
+        float[] sourceRow = centerRow.clone();
+        float[] sourceCol = centerCol.clone();
+        for (int idx = 0; idx < n; idx++) {
+            if (radius[idx] <= 0.0f) continue;
+            int up = dominantUpstream[idx];
+            int down = downstream[idx];
+            if (up < 0 || down < 0 || down >= n || radius[down] <= 0.0f) continue;
+
+            float row = sourceRow[idx] * 0.50f + sourceRow[up] * 0.25f + sourceRow[down] * 0.25f;
+            float col = sourceCol[idx] * 0.50f + sourceCol[up] * 0.25f + sourceCol[down] * 0.25f;
+            centerRow[idx] = Math.max(0.0f, Math.min(height - 1.0f, row));
+            centerCol[idx] = Math.max(0.0f, Math.min(width - 1.0f, col));
         }
     }
 
@@ -300,33 +380,93 @@ public final class FluvialRiverNetwork {
         return Math.max(0.00005f, (filledSurface[idx] - filledSurface[down]) / dist);
     }
 
-    private static void stampChannel(int center, float surface, float depthM, float radiusPx, float normalizedFlow,
-                                     float[] adjusted, float[] river, float[] waterSurface, int height, int width) {
-        int cr = center / width;
-        int cc = center - cr * width;
+    private static void stampChannelSegment(
+            float startRow,
+            float startCol,
+            float endRow,
+            float endCol,
+            float startSurface,
+            float endSurface,
+            float startDepthM,
+            float endDepthM,
+            float startRadiusPx,
+            float endRadiusPx,
+            float startNormalizedFlow,
+            float endNormalizedFlow,
+            float[] adjusted,
+            float[] river,
+            float[] waterSurface,
+            float[] waterSurfacePriority,
+            int height,
+            int width) {
+        float dr = endRow - startRow;
+        float dc = endCol - startCol;
+        float distance = (float) Math.sqrt(dr * dr + dc * dc);
+        int samples = Math.max(1, (int) Math.ceil(distance / CHANNEL_SAMPLE_STEP_PX));
+        for (int sample = 0; sample <= samples; sample++) {
+            float t = sample / (float) samples;
+            stampChannel(
+                    startRow + dr * t,
+                    startCol + dc * t,
+                    startSurface + (endSurface - startSurface) * t,
+                    startDepthM + (endDepthM - startDepthM) * t,
+                    startRadiusPx + (endRadiusPx - startRadiusPx) * t,
+                    startNormalizedFlow + (endNormalizedFlow - startNormalizedFlow) * t,
+                    adjusted, river, waterSurface, waterSurfacePriority, height, width);
+        }
+    }
+
+    private static void stampChannel(
+            float centerRow,
+            float centerCol,
+            float surface,
+            float depthM,
+            float radiusPx,
+            float normalizedFlow,
+            float[] adjusted,
+            float[] river,
+            float[] waterSurface,
+            float[] waterSurfacePriority,
+            int height,
+            int width) {
+        int cr = Math.round(centerRow);
+        int cc = Math.round(centerCol);
         int rRadius = Math.max(1, (int) Math.ceil(radiusPx));
         float targetBed = surface - depthM;
         for (int r = Math.max(0, cr - rRadius); r <= Math.min(height - 1, cr + rRadius); r++) {
             for (int c = Math.max(0, cc - rRadius); c <= Math.min(width - 1, cc + rRadius); c++) {
-                float d = (float) Math.sqrt((r - cr) * (r - cr) + (c - cc) * (c - cc));
+                float rowDistance = r - centerRow;
+                float colDistance = c - centerCol;
+                float d = (float) Math.sqrt(rowDistance * rowDistance + colDistance * colDistance);
                 if (d > radiusPx + 0.5f) continue;
                 int idx = r * width + c;
                 float x = clamp01(1.0f - d / Math.max(0.5f, radiusPx + 0.35f));
                 float crossSection = x * x * (3.0f - 2.0f * x);
-                float localBed = adjusted[idx] + (targetBed - adjusted[idx]) * crossSection;
+                if (crossSection <= EPS) continue;
+                float bedBlend = crossSection * crossSection * (3.0f - 2.0f * crossSection);
+                float localBed = adjusted[idx] + (targetBed - adjusted[idx]) * bedBlend;
                 adjusted[idx] = Math.min(adjusted[idx], localBed);
-                river[idx] = Math.max(river[idx], Math.max(0.18f, normalizedFlow) * crossSection);
-                if (Float.isNaN(waterSurface[idx]) || surface > waterSurface[idx]) waterSurface[idx] = surface;
+                river[idx] = Math.max(river[idx], (0.24f + 0.76f * normalizedFlow) * crossSection);
+                // The closest centre-line owns the local surface. Taking the highest
+                // overlapping stamp projected lake levels into outlet streams.
+                if (crossSection > waterSurfacePriority[idx]) {
+                    waterSurface[idx] = surface;
+                    waterSurfacePriority[idx] = crossSection;
+                }
             }
         }
     }
 
-    private static void smoothChannelEdges(float[] adjusted, float[] river, float[] lake, int height, int width) {
+    /**
+     * Soften over-cut cells near a river without ever pulling a bank farther downward.
+     * Detailed terrain later restores the navigable centre depth.
+     */
+    private static void softenChannelBanks(float[] adjusted, float[] river, int height, int width) {
         float[] src = adjusted.clone();
         for (int r = 1; r < height - 1; r++) {
             for (int c = 1; c < width - 1; c++) {
                 int idx = r * width + c;
-                if (river[idx] < 0.08f && lake[idx] < LAKE_MIN_DEPTH_M) continue;
+                if (river[idx] < 0.025f) continue;
                 float sum = 0.0f;
                 float weight = 0.0f;
                 for (int k = 0; k < 8; k++) {
@@ -336,8 +476,10 @@ public final class FluvialRiverNetwork {
                     weight += w;
                 }
                 float avg = sum / Math.max(EPS, weight);
-                float blend = lake[idx] >= LAKE_MIN_DEPTH_M ? 0.12f : 0.18f * clamp01(river[idx]);
-                adjusted[idx] = adjusted[idx] * (1.0f - blend) + avg * blend;
+                if (avg <= src[idx]) continue;
+                float bankPosition = clamp01(river[idx] / 0.42f);
+                float bankBand = 4.0f * bankPosition * (1.0f - bankPosition);
+                adjusted[idx] = src[idx] + (avg - src[idx]) * (0.16f * bankBand);
             }
         }
     }

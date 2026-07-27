@@ -23,7 +23,8 @@ public final class FluvialWaterIntegrator {
     private static final Logger LOG = LoggerFactory.getLogger(FluvialWaterIntegrator.class);
     private static final BlockState WATER = Blocks.WATER.defaultBlockState();
     /** Weak projected fringes shape the bank but must not force a full block of water. */
-    private static final int MIN_FORCED_WATER_FIELD = 16;
+    private static final int MIN_FORCED_WATER_FIELD = 14;
+    private static final int LAKE_SURFACE_LOWERING_BLOCKS = 0;
 
     private FluvialWaterIntegrator() {
     }
@@ -48,7 +49,7 @@ public final class FluvialWaterIntegrator {
             return terrainY;
         }
 
-        int waterY = HeightConverter.convertToMinecraftHeight(waterMetres);
+        int waterY = projectedWaterY(data, localZ, localX, waterMetres);
         if (waterY > terrainY || waterField(data, localZ, localX) < MIN_FORCED_WATER_FIELD) {
             return terrainY;
         }
@@ -66,7 +67,7 @@ public final class FluvialWaterIntegrator {
             return Integer.MIN_VALUE;
         }
         int terrainY = HeightConverter.convertToMinecraftHeight(bedMetres);
-        int waterY = HeightConverter.convertToMinecraftHeight(waterMetres);
+        int waterY = projectedWaterY(data, localZ, localX, waterMetres);
         if (waterY <= terrainY && waterField(data, localZ, localX) < MIN_FORCED_WATER_FIELD) {
             return Integer.MIN_VALUE;
         }
@@ -171,7 +172,25 @@ public final class FluvialWaterIntegrator {
     }
 
     private static int waterField(HeightmapData data, int localZ, int localX) {
-        return data.riverWater == null ? 255 : data.riverWater[localZ][localX] & 0xFF;
+        if (data.riverWater == null) return 127;
+        return data.riverWater[localZ][localX] & 0x7F;
+    }
+
+    private static int projectedWaterY(
+            HeightmapData data,
+            int localZ,
+            int localX,
+            short waterMetres) {
+        int waterY = HeightConverter.convertToMinecraftHeight(waterMetres);
+        if (isLake(data, localZ, localX)) {
+            waterY -= LAKE_SURFACE_LOWERING_BLOCKS;
+        }
+        return waterY;
+    }
+
+    private static boolean isLake(HeightmapData data, int localZ, int localX) {
+        return data.riverWater != null
+                && (data.riverWater[localZ][localX] & 0x80) != 0;
     }
 
     private static boolean isShoreline(HeightmapData data, int localZ, int localX) {

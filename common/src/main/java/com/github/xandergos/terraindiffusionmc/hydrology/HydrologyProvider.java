@@ -38,7 +38,7 @@ public final class HydrologyProvider {
     private static final Logger LOG = LoggerFactory.getLogger(HydrologyProvider.class);
 
     /** Increment when generated hydrology, typed water encoding or projection semantics change. */
-    private static final int ALGORITHM_VERSION = 3;
+    private static final int ALGORITHM_VERSION = 5;
     private static final int DISK_FORMAT_VERSION = 2;
     private static final int DISK_MAGIC = 0x54444859; // TDHY
     /** Keeps the initial explorer viewport centred on a canonical grid boundary-compatible origin. */
@@ -368,33 +368,26 @@ public final class HydrologyProvider {
         riverOut[outputIndex] = river;
         lakeOut[outputIndex] = lake;
 
-        float lakeSurfaceWeight = 0.0f;
-        float lakeSurfaceSum = 0.0f;
-        float riverSurfaceWeight = 0.0f;
-        float riverSurfaceSum = 0.0f;
+        float surfaceWeight = 0.0f;
+        float surfaceSum = 0.0f;
         float[] weights = {w00, w01, w10, w11};
         int[] indexes = {i00, i01, i10, i11};
-        float[] rivers = {r00, r01, r10, r11};
-        float[] lakes = {l00, l01, l10, l11};
+        byte[] fields = {f00, f01, f10, f11};
         for (int corner = 0; corner < 4; corner++) {
             short encodedSurface = nativeRegion.waterSurface[indexes[corner]];
             if (encodedSurface == HeightmapData.NO_FLUVIAL_WATER) continue;
-            float surface = encodedSurface;
-            if (lakes[corner] > 0.0f) {
-                float weight = weights[corner] * Math.max(0.01f, lakes[corner]);
-                lakeSurfaceWeight += weight;
-                lakeSurfaceSum += surface * weight;
-            } else if (rivers[corner] > 0.0f) {
-                float weight = weights[corner] * Math.max(0.01f, rivers[corner]);
-                riverSurfaceWeight += weight;
-                riverSurfaceSum += surface * weight;
-            }
+            int intensityBits = fields[corner] & 0x7F;
+            if (intensityBits == 0) continue;
+            float weight = weights[corner] * (intensityBits / 127.0f);
+            surfaceWeight += weight;
+            surfaceSum += encodedSurface * weight;
         }
 
-        if (lake > 0.02f && lakeSurfaceWeight > 0.0f) {
-            surfaceOut[outputIndex] = lakeSurfaceSum / lakeSurfaceWeight;
-        } else if (river > 0.005f && riverSurfaceWeight > 0.0f) {
-            surfaceOut[outputIndex] = riverSurfaceSum / riverSurfaceWeight;
+        if ((lake > 0.02f || river > 0.005f) && surfaceWeight > 0.0f) {
+            // Blend all locally contributing surfaces with comparable encoded intensities.
+            // Giving any tiny lake contribution absolute priority projected the lake spill
+            // level into the outlet river and produced a raised tongue of water.
+            surfaceOut[outputIndex] = surfaceSum / surfaceWeight;
         } else {
             surfaceOut[outputIndex] = Float.NaN;
         }
