@@ -95,11 +95,59 @@ public final class FluvialRiverNetwork {
         }
     }
 
-    /** Compact uint8 water intensity used by cached hydrology tiles. */
+    /**
+     * Compact typed water field used by canonical native hydrology tiles.
+     *
+     * <p>Zero means dry. Values 1..127 encode river strength. Values 129..255 encode lake depth with the high bit
+     * set. A lake wins over a river in overlapping cells because lake water level and shoreline semantics are the
+     * stronger constraint during detailed-terrain projection.</p>
+     */
+    public static byte encodeWaterField(float riverStrength, float lakeDepth) {
+        if (lakeDepth >= LAKE_MIN_DEPTH_M) {
+            int intensity = Math.max(1, Math.min(127,
+                    Math.round(clamp01(lakeDepth / 24.0f) * 127.0f)));
+            return (byte) (0x80 | intensity);
+        }
+        if (riverStrength > 0.0f) {
+            int intensity = Math.max(1, Math.min(127,
+                    Math.round(clamp01(riverStrength) * 127.0f)));
+            return (byte) intensity;
+        }
+        return 0;
+    }
+
+    /** Backward-compatible method name; the returned byte now contains typed river/lake data. */
     public static byte encodeWaterMask(float riverStrength, float lakeDepth) {
-        float riverValue = clamp01(riverStrength) * 255.0f;
-        float lakeValue = clamp01(lakeDepth / 24.0f) * 255.0f;
-        return (byte) Math.max(0, Math.min(255, Math.round(Math.max(riverValue, lakeValue))));
+        return encodeWaterField(riverStrength, lakeDepth);
+    }
+
+    public static float decodeRiverStrength(byte waterField) {
+        int unsigned = waterField & 0xFF;
+        if (unsigned == 0 || (unsigned & 0x80) != 0) return 0.0f;
+        return (unsigned & 0x7F) / 127.0f;
+    }
+
+    public static float decodeLakeDepth(byte waterField) {
+        int unsigned = waterField & 0xFF;
+        if ((unsigned & 0x80) == 0) return 0.0f;
+        return (unsigned & 0x7F) * (24.0f / 127.0f);
+    }
+
+    /** Apply projected canonical water to biomes classified on detailed terrain. */
+    public static void applyProjectedWaterBiomes(short[] biomes, float[] climate,
+                                                  float[] riverStrength, float[] lakeDepth,
+                                                  int height, int width) {
+        int n = height * width;
+        if (biomes.length != n || riverStrength.length != n || lakeDepth.length != n) {
+            throw new IllegalArgumentException("Projected water/biome arrays do not match grid shape");
+        }
+        for (int index = 0; index < n; index++) {
+            if (riverStrength[index] < 0.10f && lakeDepth[index] < 0.16f) continue;
+            short current = biomes[index];
+            if (isOceanOrShore(current)) continue;
+            float temp = climate != null && climate.length >= n ? climate[index] : 8.0f;
+            biomes[index] = temp < -1.0f ? TerrainBiomeCatalog.FROZEN_RIVER : TerrainBiomeCatalog.RIVER;
+        }
     }
 
     private static boolean isOceanOrShore(short biome) {

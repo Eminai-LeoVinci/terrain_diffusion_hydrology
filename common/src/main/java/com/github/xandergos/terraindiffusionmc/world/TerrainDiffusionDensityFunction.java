@@ -1,6 +1,7 @@
 package com.github.xandergos.terraindiffusionmc.world;
 
 import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
+import com.github.xandergos.terraindiffusionmc.hydrology.FluvialWaterIntegrator;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider.HeightmapData;
 import com.mojang.serialization.MapCodec;
@@ -47,7 +48,7 @@ public class TerrainDiffusionDensityFunction implements DensityFunction {
         int localX = Math.max(0, Math.min(data.width  - 1, x - blockStartX));
         int localZ = Math.max(0, Math.min(data.height - 1, z - blockStartZ));
 
-        int targetHeight = HeightConverter.convertToMinecraftHeight(data.heightmap[localZ][localX]);
+        int targetHeight = FluvialWaterIntegrator.terrainSurfaceY(data, localZ, localX);
         return terrainSignedDensity(targetHeight, y);
     }
 
@@ -112,8 +113,7 @@ public class TerrainDiffusionDensityFunction implements DensityFunction {
             int localX = Math.max(0, Math.min(data.width  - 1, x - ctx.blockStartX));
             int localZ = Math.max(0, Math.min(data.height - 1, z - ctx.blockStartZ));
 
-            int targetHeight = HeightConverter
-                .convertToMinecraftHeight(data.heightmap[localZ][localX]);
+            int targetHeight = FluvialWaterIntegrator.terrainSurfaceY(data, localZ, localX);
             densities[i] = terrainSignedDensity(targetHeight, y);
         }
     }

@@ -379,26 +379,31 @@ public final class LocalTerrainProvider {
     }
 
     private HeightmapData handleUpsampled(int i1, int j1, int i2, int j2, int scale) {
-        HydrologyProvider.HydrologyRegion hydrology = hydrologyProvider.getRegion(
-                instanceSeed, i1, j1, i2, j2, scale, true);
-        return buildHeightmapData(hydrology.adjustedElevation(), hydrology.biomeIndexes(),
-                hydrology.waterMask(), hydrology.waterSurface(), hydrology.height(), hydrology.width());
+        DetailedTerrainData detailed = buildDetailedTerrainData(i1, j1, i2, j2, scale, true);
+        return buildHeightmapData(detailed.elevation(), detailed.biomeIndexes(),
+                detailed.waterMask(), detailed.waterSurface(), detailed.height(), detailed.width());
     }
 
     /** Compatibility/full-data path. World generation and detail_raw use compact specialised paths instead. */
     private RiverTerrainData buildRiverTerrainData(int i1, int j1, int i2, int j2, int scale, boolean withBiomes) {
-        HydrologyProvider.HydrologyRegion hydrology = hydrologyProvider.getRegion(
-                instanceSeed, i1, j1, i2, j2, scale, withBiomes);
-        float[] climate = sampleClimate(i1, j1, i2, j2, scale);
-        return new RiverTerrainData(
-                shortsToFloats(hydrology.adjustedElevation()),
-                climate,
-                withBiomes ? hydrology.biomeIndexes() : null,
-                hydrology.waterMask(),
-                decodeWaterSurface(hydrology.waterSurface()),
-                hydrology.width(),
-                hydrology.height()
-        );
+        if (scale <= 1) {
+            HydrologyProvider.HydrologyRegion hydrology = hydrologyProvider.getNativeRegion(
+                    instanceSeed, i1, j1, i2, j2, withBiomes);
+            float[] climate = sampleClimate(i1, j1, i2, j2, 1);
+            return new RiverTerrainData(
+                    shortsToFloats(hydrology.adjustedElevation()),
+                    climate,
+                    withBiomes ? hydrology.biomeIndexes() : null,
+                    hydrology.waterMask(),
+                    decodeWaterSurface(hydrology.waterSurface()),
+                    hydrology.width(),
+                    hydrology.height()
+            );
+        }
+
+        DetailedTerrainData detailed = buildDetailedTerrainData(i1, j1, i2, j2, scale, withBiomes);
+        return new RiverTerrainData(detailed.elevation(), detailed.climate(), detailed.biomeIndexes(),
+                detailed.waterMask(), detailed.waterSurface(), detailed.width(), detailed.height());
     }
 
     private ExplorerDetailData buildExplorerDetailData(int i1, int j1, int i2, int j2) {
@@ -417,46 +422,34 @@ public final class LocalTerrainProvider {
                 hydrology.biomeIndexes(), hydrology.width(), hydrology.height());
     }
 
-    /** Generate exactly one fixed hydrology tile, including its fixed analysis halo. */
+    /** Generate exactly one fixed native hydrology tile, including its fixed native analysis halo. */
     private HydrologyProvider.HydrologyTile computeHydrologyTile(
-            int coreI0, int coreJ0, int coreSize, int halo, int scale) {
+            int coreI0, int coreJ0, int coreSize, int halo) {
         int analysisI0 = coreI0 - halo;
         int analysisJ0 = coreJ0 - halo;
         int analysisI1 = coreI0 + coreSize + halo;
         int analysisJ1 = coreJ0 + coreSize + halo;
         int analysisHeight = analysisI1 - analysisI0;
         int analysisWidth = analysisJ1 - analysisJ0;
-        float pixelSizeM = NATIVE_RESOLUTION / Math.max(1, scale);
 
-        float[] elevation;
-        float[] climate;
-        if (scale <= 1) {
-            float[][] raw = pipeline.get(analysisI0, analysisJ0, analysisI1, analysisJ1, true);
-            elevation = raw[0];
-            climate = raw[1];
-        } else {
-            UpsampledTerrainSample sample = sampleUpsampledTerrain(
-                    analysisI0, analysisJ0, analysisI1, analysisJ1, scale);
-            elevation = addElevationNoise(sample.elevation(), sample.elevationWithBorder(),
-                    analysisI0, analysisJ0, analysisHeight, analysisWidth, pixelSizeM);
-            climate = sample.climate();
-        }
-
+        float[][] raw = pipeline.get(analysisI0, analysisJ0, analysisI1, analysisJ1, true);
+        float[] elevation = raw[0];
+        float[] climate = raw[1];
         FluvialRiverNetwork.RiverResult padded = FluvialRiverNetwork.build(
-                analysisI0, analysisJ0, elevation, climate, analysisHeight, analysisWidth, pixelSizeM);
+                analysisI0, analysisJ0, elevation, climate, analysisHeight, analysisWidth, NATIVE_RESOLUTION);
         float[] coreElevation = padded.cropAdjustedElevation(halo, halo, coreSize, coreSize);
         float[] coreClimate = cropClimate(climate, analysisHeight, analysisWidth,
                 halo, halo, coreSize, coreSize);
         float[] classifierElevation = padded.cropAdjustedElevation(
                 halo - 1, halo - 1, coreSize + 2, coreSize + 2);
         short[] biomes = BiomeClassifier.classify(coreElevation, coreClimate,
-                coreI0, coreJ0, classifierElevation, coreSize, coreSize, pixelSizeM);
+                coreI0, coreJ0, classifierElevation, coreSize, coreSize, NATIVE_RESOLUTION);
         FluvialRiverNetwork.applyRiverBiomesFromWindow(
                 biomes, coreClimate, padded, halo, halo, coreSize, coreSize);
 
         int cells = Math.multiplyExact(coreSize, coreSize);
         short[] compactElevation = new short[cells];
-        byte[] compactWaterMask = new byte[cells];
+        byte[] compactWaterField = new byte[cells];
         short[] compactWaterSurface = new short[cells];
         float[] riverStrength = padded.riverStrength();
         float[] lakeDepth = padded.lakeDepth();
@@ -468,7 +461,7 @@ public final class LocalTerrainProvider {
                 int sourceIndex = sourceOffset + col;
                 int targetIndex = targetOffset + col;
                 compactElevation[targetIndex] = clampTerrainElevationToShort(coreElevation[targetIndex]);
-                compactWaterMask[targetIndex] = FluvialRiverNetwork.encodeWaterMask(
+                compactWaterField[targetIndex] = FluvialRiverNetwork.encodeWaterField(
                         riverStrength[sourceIndex], lakeDepth[sourceIndex]);
                 float surface = waterSurface[sourceIndex];
                 compactWaterSurface[targetIndex] = Float.isFinite(surface)
@@ -477,20 +470,131 @@ public final class LocalTerrainProvider {
             }
         }
 
-        LOG.info("Generated canonical hydrology tile at ({}, {}) size {} scale {} with halo {} ({} MiB compact)",
-                coreJ0, coreI0, coreSize, scale, halo,
+        LOG.info("Generated canonical native hydrology tile at ({}, {}) size {} with halo {} ({} MiB compact)",
+                coreJ0, coreI0, coreSize, halo,
                 (compactElevation.length * 7L) / (1024L * 1024L));
         return new HydrologyProvider.HydrologyTile(
                 coreI0,
                 coreJ0,
                 compactElevation,
-                compactWaterMask,
+                compactWaterField,
                 compactWaterSurface,
                 biomes,
                 coreSize,
                 coreSize
         );
     }
+
+    /**
+     * Build detailed block-space terrain while keeping native hydrology as the only drainage source.
+     * The expanded one-block border is retained through classification so slopes and shores remain continuous
+     * across Minecraft terrain-region boundaries.
+     */
+    private DetailedTerrainData buildDetailedTerrainData(
+            int i1, int j1, int i2, int j2, int scale, boolean withBiomes) {
+        int height = i2 - i1;
+        int width = j2 - j1;
+        int expandedI1 = i1 - 1;
+        int expandedJ1 = j1 - 1;
+        int expandedI2 = i2 + 1;
+        int expandedJ2 = j2 + 1;
+        int expandedHeight = height + 2;
+        int expandedWidth = width + 2;
+        float pixelSizeM = NATIVE_RESOLUTION / scale;
+
+        UpsampledTerrainSample sample = sampleUpsampledTerrain(
+                expandedI1, expandedJ1, expandedI2, expandedJ2, scale);
+        float[] detailedExpanded = addElevationNoise(sample.elevation(), sample.elevationWithBorder(),
+                expandedI1, expandedJ1, expandedHeight, expandedWidth, pixelSizeM);
+        HydrologyProvider.ProjectedRegion projected = hydrologyProvider.getProjectedRegion(
+                instanceSeed, expandedI1, expandedJ1, expandedI2, expandedJ2, scale);
+        applyProjectedHydrology(detailedExpanded, sample.elevation(), projected, pixelSizeM);
+
+        float[] coreElevation = cropFlat(detailedExpanded, expandedHeight, expandedWidth,
+                1, 1, height, width);
+        float[] coreClimate = cropClimate(sample.climate(), expandedHeight, expandedWidth,
+                1, 1, height, width);
+        float[] coreRiver = cropFlat(projected.riverStrength(), expandedHeight, expandedWidth,
+                1, 1, height, width);
+        float[] coreLake = cropFlat(projected.lakeDepth(), expandedHeight, expandedWidth,
+                1, 1, height, width);
+        float[] coreWaterSurface = cropFlat(projected.waterSurface(), expandedHeight, expandedWidth,
+                1, 1, height, width);
+
+        byte[] waterMask = new byte[height * width];
+        for (int index = 0; index < waterMask.length; index++) {
+            if (!Float.isFinite(coreWaterSurface[index])) continue;
+            float river = coreRiver[index];
+            float lake = coreLake[index];
+            if (!projectedWaterVisible(river, lake)) continue;
+            waterMask[index] = encodeProjectedWaterMask(river, lake);
+        }
+
+        short[] biomes = null;
+        if (withBiomes) {
+            biomes = BiomeClassifier.classify(coreElevation, coreClimate,
+                    i1, j1, detailedExpanded, height, width, pixelSizeM);
+            FluvialRiverNetwork.applyProjectedWaterBiomes(
+                    biomes, coreClimate, coreRiver, coreLake, height, width);
+        }
+
+        return new DetailedTerrainData(coreElevation, coreClimate, biomes,
+                waterMask, coreWaterSurface, height, width);
+    }
+
+    private static void applyProjectedHydrology(
+            float[] detailedElevation,
+            float[] smoothBaseElevation,
+            HydrologyProvider.ProjectedRegion projected,
+            float pixelSizeM) {
+        if (detailedElevation.length != smoothBaseElevation.length
+                || detailedElevation.length != projected.adjustedElevation().length) {
+            throw new IllegalArgumentException("Projected hydrology and detailed terrain shapes do not match");
+        }
+        float minimumWaterDepthM = Math.max(0.75f, pixelSizeM * 0.60f);
+        for (int index = 0; index < detailedElevation.length; index++) {
+            float river = projected.riverStrength()[index];
+            float lake = projected.lakeDepth()[index];
+            float riverInfluence = smoothstep(0.015f, 0.22f, river);
+            float lakeInfluence = smoothstep(0.03f, 0.75f, lake);
+            float influence = Math.max(riverInfluence, lakeInfluence);
+            if (influence <= 0.0f) continue;
+
+            float carveDepth = Math.max(0.0f,
+                    smoothBaseElevation[index] - projected.adjustedElevation()[index]);
+            float finalElevation = detailedElevation[index] - carveDepth * influence;
+            float surface = projected.waterSurface()[index];
+            if (Float.isFinite(surface) && projectedWaterVisible(river, lake)) {
+                // Detailed high-frequency relief may shape the bank, but may not close a canonical river or lake.
+                float interior = Math.max(riverInfluence, lakeInfluence);
+                float targetBed = surface - minimumWaterDepthM * (0.35f + 0.65f * interior);
+                finalElevation = Math.min(finalElevation, targetBed);
+            }
+            detailedElevation[index] = finalElevation;
+        }
+    }
+
+    private static boolean projectedWaterVisible(float riverStrength, float lakeDepth) {
+        return riverStrength >= 0.025f || lakeDepth >= 0.08f;
+    }
+
+    private static byte encodeProjectedWaterMask(float riverStrength, float lakeDepth) {
+        float riverValue = smoothstep(0.015f, 0.22f, riverStrength);
+        float lakeValue = smoothstep(0.03f, 0.75f, lakeDepth);
+        int value = Math.max(1, Math.min(255,
+                Math.round(Math.max(riverValue, lakeValue) * 255.0f)));
+        return (byte) value;
+    }
+
+    private static float smoothstep(float edge0, float edge1, float value) {
+        if (value <= edge0) return 0.0f;
+        if (value >= edge1) return 1.0f;
+        float t = (value - edge0) / (edge1 - edge0);
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    private record DetailedTerrainData(float[] elevation, float[] climate, short[] biomeIndexes,
+                                       byte[] waterMask, float[] waterSurface, int height, int width) {}
 
     private float[] sampleClimate(int i1, int j1, int i2, int j2, int scale) {
         if (scale <= 1) {
@@ -606,6 +710,21 @@ public final class LocalTerrainProvider {
                     result[ch * H * W + r * W + c] = chUp[cropI1 + r][cropJ1 + c];
         }
         return result;
+    }
+
+    private static float[] cropFlat(float[] src, int srcH, int srcW,
+                                    int row0, int col0, int H, int W) {
+        float[] out = new float[H * W];
+        for (int row = 0; row < H; row++) {
+            int sourceRow = Math.max(0, Math.min(srcH - 1, row0 + row));
+            int sourceOffset = sourceRow * srcW;
+            int targetOffset = row * W;
+            for (int col = 0; col < W; col++) {
+                int sourceCol = Math.max(0, Math.min(srcW - 1, col0 + col));
+                out[targetOffset + col] = src[sourceOffset + sourceCol];
+            }
+        }
+        return out;
     }
 
     private static float[] cropFlat(float[][] src, int r0, int c0, int H, int W, int srcH, int srcW) {
