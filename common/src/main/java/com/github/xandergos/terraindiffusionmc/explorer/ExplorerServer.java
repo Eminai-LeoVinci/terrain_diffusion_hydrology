@@ -386,8 +386,9 @@ public final class ExplorerServer {
 
     /**
      * GET /api/detail_raw — port of detail_raw().
-     * Binary: int16-LE elevation + optional int16-LE temperature in 0.01 C + int16-LE biome.
-     * Headers: X-Height, X-Width, X-Has-Temp, X-Has-Biome, X-Temp-Encoding.
+     * Binary: int16-LE elevation + optional int16-LE temperature in 0.01 C
+     * + int16-LE biome + uint8 typed hydrology field.
+     * Headers: X-Height, X-Width, X-Has-Temp, X-Has-Biome, X-Has-Water, X-Temp-Encoding.
      */
     private static void handleDetailRaw(HttpExchange ex) throws IOException {
         if (!ex.getRequestMethod().equalsIgnoreCase("GET")) { send405(ex); return; }
@@ -409,10 +410,12 @@ public final class ExplorerServer {
             short[] elevation = detailData.elevation;
             short[] temperature = detailData.temperatureCentiC;
             short[] biomeIndexes = detailData.biomeIndexes;
+            byte[] waterField = detailData.waterField;
 
             boolean hasTemp = temperature != null;
+            boolean hasWater = waterField != null;
             int cells = Math.multiplyExact(H, W);
-            int payloadSize = cells * (hasTemp ? 6 : 4);
+            int payloadSize = cells * (hasTemp ? 6 : 4) + (hasWater ? cells : 0);
             ByteBuffer payloadBuffer = ByteBuffer.allocate(payloadSize).order(ByteOrder.LITTLE_ENDIAN);
             for (short value : elevation) payloadBuffer.putShort(value);
             if (hasTemp) {
@@ -421,6 +424,7 @@ public final class ExplorerServer {
             for (int index = 0; index < cells; index++) {
                 payloadBuffer.putShort(biomeIndexes != null ? biomeIndexes[index] : 0);
             }
+            if (hasWater) payloadBuffer.put(waterField);
             byte[] payload = payloadBuffer.array();
 
             ex.getResponseHeaders().set("Content-Type", "application/octet-stream");
@@ -429,9 +433,10 @@ public final class ExplorerServer {
             ex.getResponseHeaders().set("X-Width", String.valueOf(W));
             ex.getResponseHeaders().set("X-Has-Temp", hasTemp ? "1" : "0");
             ex.getResponseHeaders().set("X-Has-Biome", "1");
+            ex.getResponseHeaders().set("X-Has-Water", hasWater ? "1" : "0");
             ex.getResponseHeaders().set("X-Temp-Encoding", "int16-centi-celsius");
             ex.getResponseHeaders().set("Access-Control-Expose-Headers",
-                    "X-Height, X-Width, X-Has-Temp, X-Has-Biome, X-Temp-Encoding");
+                    "X-Height, X-Width, X-Has-Temp, X-Has-Biome, X-Has-Water, X-Temp-Encoding");
             ex.sendResponseHeaders(200, payload.length);
             ex.getResponseBody().write(payload);
         } catch (Exception e) {

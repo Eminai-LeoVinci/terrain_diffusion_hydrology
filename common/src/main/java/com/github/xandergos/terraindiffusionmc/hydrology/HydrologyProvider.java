@@ -136,8 +136,8 @@ public final class HydrologyProvider {
             throw new IllegalArgumentException("Explorer canonical hydrology must be requested at native scale 1");
         }
         HydrologyRegion nativeRegion = getNativeRegion(seed, i1, j1, i2, j2, true);
-        return new ExplorerRegion(nativeRegion.adjustedElevation, nativeRegion.biomeIndexes,
-                nativeRegion.height, nativeRegion.width);
+        return new ExplorerRegion(nativeRegion.adjustedElevation, nativeRegion.waterField,
+                nativeRegion.biomeIndexes, nativeRegion.height, nativeRegion.width);
     }
 
     /**
@@ -635,5 +635,6 @@ public final class HydrologyProvider {
     public record ProjectedRegion(float[] adjustedElevation, float[] riverStrength, float[] lakeDepth,
                                   float[] waterSurface, int height, int width) {}
 
-    public record ExplorerRegion(short[] adjustedElevation, short[] biomeIndexes, int height, int width) {}
+    public record ExplorerRegion(short[] adjustedElevation, byte[] waterField,
+                                 short[] biomeIndexes, int height, int width) {}
 }

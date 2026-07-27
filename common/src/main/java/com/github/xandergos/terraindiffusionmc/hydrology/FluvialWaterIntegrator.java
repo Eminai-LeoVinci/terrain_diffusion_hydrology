@@ -22,6 +22,8 @@ import org.slf4j.LoggerFactory;
 public final class FluvialWaterIntegrator {
     private static final Logger LOG = LoggerFactory.getLogger(FluvialWaterIntegrator.class);
     private static final BlockState WATER = Blocks.WATER.defaultBlockState();
+    /** Weak projected fringes shape the bank but must not force a full block of water. */
+    private static final int MIN_FORCED_WATER_FIELD = 16;
 
     private FluvialWaterIntegrator() {
     }
@@ -30,8 +32,8 @@ public final class FluvialWaterIntegrator {
      * Resolve the first air block above the generated terrain for one column.
      *
      * <p>Hydrology elevations are stored in metres and Minecraft terrain is vertically quantized. A shallow channel
-     * can therefore have its bed and water surface collapse to the same Minecraft Y. In a valid water column we lower
-     * the density surface just enough to preserve at least one block of water.</p>
+     * can therefore have its bed and water surface collapse to the same Minecraft Y. Only the interior of a water
+     * body may force one full block; a weak projected fringe remains part of the bank.</p>
      */
     public static int terrainSurfaceY(HeightmapData data, int localZ, int localX) {
         short bedMetres = data.heightmap[localZ][localX];
@@ -47,7 +49,10 @@ public final class FluvialWaterIntegrator {
         }
 
         int waterY = HeightConverter.convertToMinecraftHeight(waterMetres);
-        return Math.min(terrainY, waterY - 1);
+        if (waterY > terrainY || waterField(data, localZ, localX) < MIN_FORCED_WATER_FIELD) {
+            return terrainY;
+        }
+        return waterY - 1;
     }
 
     /** Returns the exclusive top Y of a fluvial water column, or {@link Integer#MIN_VALUE} when absent. */
@@ -60,7 +65,12 @@ public final class FluvialWaterIntegrator {
         if (waterMetres < bedMetres) {
             return Integer.MIN_VALUE;
         }
-        return HeightConverter.convertToMinecraftHeight(waterMetres);
+        int terrainY = HeightConverter.convertToMinecraftHeight(bedMetres);
+        int waterY = HeightConverter.convertToMinecraftHeight(waterMetres);
+        if (waterY <= terrainY && waterField(data, localZ, localX) < MIN_FORCED_WATER_FIELD) {
+            return Integer.MIN_VALUE;
+        }
+        return waterY;
     }
 
     /**
@@ -158,6 +168,10 @@ public final class FluvialWaterIntegrator {
         if (data.riverWaterSurface == null) return false;
         if (data.riverWaterSurface[localZ][localX] == HeightmapData.NO_FLUVIAL_WATER) return false;
         return data.riverWater == null || data.riverWater[localZ][localX] > 0;
+    }
+
+    private static int waterField(HeightmapData data, int localZ, int localX) {
+        return data.riverWater == null ? 255 : data.riverWater[localZ][localX] & 0xFF;
     }
 
     private static boolean isShoreline(HeightmapData data, int localZ, int localX) {

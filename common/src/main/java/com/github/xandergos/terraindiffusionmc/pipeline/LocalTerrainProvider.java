@@ -109,14 +109,17 @@ public final class LocalTerrainProvider {
         public final short[] elevation;
         public final short[] temperatureCentiC;
         public final short[] biomeIndexes;
+        /** Typed hydrology field: 0=dry, 1..127=river, 129..255=lake. */
+        public final byte[] waterField;
         public final int width;
         public final int height;
 
         public ExplorerDetailData(short[] elevation, short[] temperatureCentiC, short[] biomeIndexes,
-                                  int width, int height) {
+                                  byte[] waterField, int width, int height) {
             this.elevation = elevation;
             this.temperatureCentiC = temperatureCentiC;
             this.biomeIndexes = biomeIndexes;
+            this.waterField = waterField;
             this.width = width;
             this.height = height;
         }
@@ -226,7 +229,7 @@ public final class LocalTerrainProvider {
         return submitToInferenceThread(() -> getInstance().buildRiverTerrainData(i1, j1, i2, j2, 1, withBiomes));
     }
 
-    /** Explorer detail fast path: no river-strength, lake-depth, water-mask, or water-surface region copies. */
+    /** Explorer detail fast path: compact typed water is retained without expanding river/lake fields to floats. */
     public static ExplorerDetailData getExplorerDetailData(int i1, int j1, int i2, int j2) throws Exception {
         return submitToInferenceThread(() -> getInstance().buildExplorerDetailData(i1, j1, i2, j2));
     }
@@ -419,7 +422,7 @@ public final class LocalTerrainProvider {
             }
         }
         return new ExplorerDetailData(hydrology.adjustedElevation(), temperature,
-                hydrology.biomeIndexes(), hydrology.width(), hydrology.height());
+                hydrology.biomeIndexes(), hydrology.waterField(), hydrology.width(), hydrology.height());
     }
 
     /** Generate exactly one fixed native hydrology tile, including its fixed native analysis halo. */
@@ -522,11 +525,15 @@ public final class LocalTerrainProvider {
                 1, 1, height, width);
 
         byte[] waterMask = new byte[height * width];
+        float minimumVisibleDepthM = Math.max(0.75f, pixelSizeM * 0.20f);
         for (int index = 0; index < waterMask.length; index++) {
             if (!Float.isFinite(coreWaterSurface[index])) continue;
             float river = coreRiver[index];
             float lake = coreLake[index];
             if (!projectedWaterVisible(river, lake)) continue;
+            // A weak interpolated fringe is a bank, not a water column. Keeping it dry prevents
+            // the binary mask from turning a smooth bank into a one-block vertical wall.
+            if (coreWaterSurface[index] - coreElevation[index] < minimumVisibleDepthM) continue;
             waterMask[index] = encodeProjectedWaterMask(river, lake);
         }
 
@@ -551,24 +558,28 @@ public final class LocalTerrainProvider {
                 || detailedElevation.length != projected.adjustedElevation().length) {
             throw new IllegalArgumentException("Projected hydrology and detailed terrain shapes do not match");
         }
-        float minimumWaterDepthM = Math.max(0.75f, pixelSizeM * 0.60f);
+        float minimumWaterDepthM = Math.max(0.75f, pixelSizeM * 1.05f);
         for (int index = 0; index < detailedElevation.length; index++) {
             float river = projected.riverStrength()[index];
             float lake = projected.lakeDepth()[index];
-            float riverInfluence = smoothstep(0.015f, 0.22f, river);
-            float lakeInfluence = smoothstep(0.03f, 0.75f, lake);
-            float influence = Math.max(riverInfluence, lakeInfluence);
-            if (influence <= 0.0f) continue;
+            float riverBank = smoothstep(0.0f, 0.22f, river);
+            float lakeBank = smoothstep(0.0f, 0.75f, lake);
+            float bankInfluence = Math.max(riverBank, lakeBank);
+            if (bankInfluence <= 0.0f) continue;
 
             float carveDepth = Math.max(0.0f,
                     smoothBaseElevation[index] - projected.adjustedElevation()[index]);
-            float finalElevation = detailedElevation[index] - carveDepth * influence;
+            float finalElevation = detailedElevation[index] - carveDepth * bankInfluence;
             float surface = projected.waterSurface()[index];
-            if (Float.isFinite(surface) && projectedWaterVisible(river, lake)) {
-                // Detailed high-frequency relief may shape the bank, but may not close a canonical river or lake.
-                float interior = Math.max(riverInfluence, lakeInfluence);
+            if (Float.isFinite(surface)) {
+                // Enforce a usable bed only progressively inside the water body. The old hard Math.min
+                // at the visibility threshold flattened detail and created a vertical, grid-shaped bank.
+                float riverInterior = smoothstep(0.025f, 0.16f, river);
+                float lakeInterior = smoothstep(0.08f, 0.55f, lake);
+                float interior = Math.max(riverInterior, lakeInterior);
                 float targetBed = surface - minimumWaterDepthM * (0.35f + 0.65f * interior);
-                finalElevation = Math.min(finalElevation, targetBed);
+                float constrainedBed = Math.min(finalElevation, targetBed);
+                finalElevation += (constrainedBed - finalElevation) * interior;
             }
             detailedElevation[index] = finalElevation;
         }
