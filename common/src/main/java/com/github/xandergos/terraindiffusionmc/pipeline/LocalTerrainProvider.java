@@ -30,6 +30,8 @@ public final class LocalTerrainProvider {
     private static final Logger LOG = LoggerFactory.getLogger(LocalTerrainProvider.class);
 
     private static final float NATIVE_RESOLUTION = WorldPipelineModelConfig.nativeResolution();
+    /** Extra block-space border retained while smoothing projected banks and outlet transitions. */
+    private static final int DETAILED_HYDROLOGY_BORDER = 4;
 
     private static final FastNoiseLite ELEV_NOISE_COARSE = makeFnl(99999, 1f/24f, 3, 2f, 0.5f);
     private static final FastNoiseLite ELEV_NOISE_FINE   = makeFnl(88888, 1f/6f,  2, 2f, 0.6f);
@@ -438,8 +440,18 @@ public final class LocalTerrainProvider {
         float[][] raw = pipeline.get(analysisI0, analysisJ0, analysisI1, analysisJ1, true);
         float[] elevation = raw[0];
         float[] climate = raw[1];
+        short[] sourceBiomes = BiomeClassifier.classify(
+                elevation,
+                climate,
+                analysisI0,
+                analysisJ0,
+                padElevationOnePixel(elevation, analysisHeight, analysisWidth),
+                analysisHeight,
+                analysisWidth,
+                NATIVE_RESOLUTION);
         FluvialRiverNetwork.RiverResult padded = FluvialRiverNetwork.build(
-                analysisI0, analysisJ0, elevation, climate, analysisHeight, analysisWidth, NATIVE_RESOLUTION);
+                analysisI0, analysisJ0, elevation, climate, sourceBiomes,
+                analysisHeight, analysisWidth, NATIVE_RESOLUTION);
         float[] coreElevation = padded.cropAdjustedElevation(halo, halo, coreSize, coreSize);
         float[] coreClimate = cropClimate(climate, analysisHeight, analysisWidth,
                 halo, halo, coreSize, coreSize);
@@ -490,19 +502,21 @@ public final class LocalTerrainProvider {
 
     /**
      * Build detailed block-space terrain while keeping native hydrology as the only drainage source.
-     * The expanded one-block border is retained through classification so slopes and shores remain continuous
-     * across Minecraft terrain-region boundaries.
+     *
+     * <p>Hydrology contributes only topology, water level and a smooth cross-section mask. The actual bank and bed
+     * geometry is carved into the detailed block-space terrain, never copied from the native/coarse adjusted DEM.</p>
      */
     private DetailedTerrainData buildDetailedTerrainData(
             int i1, int j1, int i2, int j2, int scale, boolean withBiomes) {
         int height = i2 - i1;
         int width = j2 - j1;
-        int expandedI1 = i1 - 1;
-        int expandedJ1 = j1 - 1;
-        int expandedI2 = i2 + 1;
-        int expandedJ2 = j2 + 1;
-        int expandedHeight = height + 2;
-        int expandedWidth = width + 2;
+        int border = DETAILED_HYDROLOGY_BORDER;
+        int expandedI1 = i1 - border;
+        int expandedJ1 = j1 - border;
+        int expandedI2 = i2 + border;
+        int expandedJ2 = j2 + border;
+        int expandedHeight = height + border * 2;
+        int expandedWidth = width + border * 2;
         float pixelSizeM = NATIVE_RESOLUTION / scale;
 
         UpsampledTerrainSample sample = sampleUpsampledTerrain(
@@ -511,19 +525,25 @@ public final class LocalTerrainProvider {
                 expandedI1, expandedJ1, expandedHeight, expandedWidth, pixelSizeM);
         HydrologyProvider.ProjectedRegion projected = hydrologyProvider.getProjectedRegion(
                 instanceSeed, expandedI1, expandedJ1, expandedI2, expandedJ2, scale);
+
         bridgeProjectedRiverGaps(projected, expandedHeight, expandedWidth, pixelSizeM);
-        applyProjectedHydrology(detailedExpanded, sample.elevation(), projected, pixelSizeM);
+        smoothProjectedHydrologyFields(projected, expandedHeight, expandedWidth);
+        bridgeProjectedRiverGaps(projected, expandedHeight, expandedWidth, pixelSizeM);
+        boolean[] outletNotches = stabilizeProjectedLakeOutlets(
+                projected, expandedHeight, expandedWidth, pixelSizeM);
+        applyProjectedHydrology(
+                detailedExpanded, projected, outletNotches, expandedHeight, expandedWidth, pixelSizeM);
 
         float[] coreElevation = cropFlat(detailedExpanded, expandedHeight, expandedWidth,
-                1, 1, height, width);
+                border, border, height, width);
         float[] coreClimate = cropClimate(sample.climate(), expandedHeight, expandedWidth,
-                1, 1, height, width);
+                border, border, height, width);
         float[] coreRiver = cropFlat(projected.riverStrength(), expandedHeight, expandedWidth,
-                1, 1, height, width);
+                border, border, height, width);
         float[] coreLake = cropFlat(projected.lakeDepth(), expandedHeight, expandedWidth,
-                1, 1, height, width);
+                border, border, height, width);
         float[] coreWaterSurface = cropFlat(projected.waterSurface(), expandedHeight, expandedWidth,
-                1, 1, height, width);
+                border, border, height, width);
 
         byte[] waterMask = new byte[height * width];
         for (int index = 0; index < waterMask.length; index++) {
@@ -536,8 +556,11 @@ public final class LocalTerrainProvider {
 
         short[] biomes = null;
         if (withBiomes) {
+            float[] classifierElevation = cropFlat(
+                    detailedExpanded, expandedHeight, expandedWidth,
+                    border - 1, border - 1, height + 2, width + 2);
             biomes = BiomeClassifier.classify(coreElevation, coreClimate,
-                    i1, j1, detailedExpanded, height, width, pixelSizeM);
+                    i1, j1, classifierElevation, height, width, pixelSizeM);
             FluvialRiverNetwork.applyProjectedWaterBiomes(
                     biomes, coreClimate, coreRiver, coreLake, height, width);
         }
@@ -546,50 +569,171 @@ public final class LocalTerrainProvider {
                 waterMask, coreWaterSurface, height, width);
     }
 
+    /**
+     * Carve smooth banks and a navigable thalweg into the detailed terrain only.
+     *
+     * <p>The local river maximum estimates discharge independently from cross-channel position. The cross-channel
+     * ratio then produces a shallow edge and a progressively deeper centre, so larger downstream rivers carry several
+     * blocks of water while high-altitude headwaters remain narrow and lightly charged.</p>
+     */
     private static void applyProjectedHydrology(
             float[] detailedElevation,
-            float[] smoothBaseElevation,
             HydrologyProvider.ProjectedRegion projected,
+            boolean[] outletNotches,
+            int height,
+            int width,
             float pixelSizeM) {
-        if (detailedElevation.length != smoothBaseElevation.length
-                || detailedElevation.length != projected.adjustedElevation().length) {
+        int n = Math.multiplyExact(height, width);
+        if (detailedElevation.length != n
+                || projected.riverStrength().length != n
+                || projected.lakeDepth().length != n
+                || projected.waterSurface().length != n
+                || outletNotches.length != n) {
             throw new IllegalArgumentException("Projected hydrology and detailed terrain shapes do not match");
         }
-        float minimumWaterDepthM = Math.max(0.75f, pixelSizeM * 1.05f);
-        for (int index = 0; index < detailedElevation.length; index++) {
+
+        float[] localRiverMaximum = localMaximum(projected.riverStrength(), height, width, 2);
+        for (int index = 0; index < n; index++) {
+            float surface = projected.waterSurface()[index];
+            if (!Float.isFinite(surface)) continue;
+
             float river = projected.riverStrength()[index];
             float lake = projected.lakeDepth()[index];
-            float riverBank = smoothstep(0.018f, 0.24f, river);
-            float riverCore = smoothstep(0.10f, 0.34f, river);
-            float lakeBank = smoothstep(0.03f, 0.75f, lake);
-            float lakeCore = smoothstep(0.12f, 0.70f, lake);
-            if (riverBank <= 0.0f && lakeBank <= 0.0f) continue;
+            float finalElevation = detailedElevation[index];
 
-            float carveDepth = Math.max(0.0f,
-                    smoothBaseElevation[index] - projected.adjustedElevation()[index]);
-            // Keep the broad bank close to the generated terrain. The native channel is only
-            // allowed to reach full depth around the centre line, where a boat actually needs it.
-            float riverCarve = Math.min(carveDepth, pixelSizeM * 0.62f)
-                    * riverCore * (0.25f + 0.75f * riverBank);
-            float lakeCarve = Math.min(carveDepth, pixelSizeM * 0.90f)
-                    * lakeCore * (0.35f + 0.65f * lakeBank);
-            float finalElevation = detailedElevation[index] - Math.max(riverCarve, lakeCarve);
-            float surface = projected.waterSurface()[index];
-            if (Float.isFinite(surface)) {
-                float riverInterior = smoothstep(0.045f, 0.20f, river);
-                float lakeInterior = smoothstep(0.10f, 0.55f, lake);
-                float interior = Math.max(riverInterior, lakeInterior);
-                float targetBed = surface - minimumWaterDepthM * (0.35f + 0.65f * interior);
-                float constrainedBed = Math.min(finalElevation, targetBed);
-                finalElevation += (constrainedBed - finalElevation) * interior;
+            if (river >= 0.008f) {
+                float localMaximum = Math.max(river, localRiverMaximum[index]);
+                float crossSection = clamp01(river / Math.max(0.018f, localMaximum));
+                float flow = smoothstep(0.07f, 0.92f, localMaximum);
+                float bankInfluence = smoothstep(0.008f, 0.065f, river);
+                float coreProfile = (float) Math.pow(smoothstep(0.12f, 0.96f, crossSection), 1.65);
+
+                float centreDepthBlocks = 1.65f + 3.95f * flow;
+                float depthBlocks = 0.30f + centreDepthBlocks * coreProfile;
+                if (outletNotches[index]) depthBlocks += 1.0f;
+                float targetBed = surface - depthBlocks * pixelSizeM;
+
+                // The weak projected fringe shapes the bank without flattening detailed terrain into the coarse DEM.
+                float bankShelf = surface + (0.72f - 0.48f * coreProfile) * pixelSizeM;
+                if (finalElevation > bankShelf) {
+                    finalElevation += (bankShelf - finalElevation) * (0.58f * bankInfluence);
+                }
+                float carved = Math.min(finalElevation, targetBed);
+                finalElevation += (carved - finalElevation) * bankInfluence;
             }
+
+            if (lake >= 0.035f) {
+                float lakeInterior = smoothstep(0.035f, 0.62f, lake);
+                float depthInBlocks = lake / Math.max(1.0f, pixelSizeM);
+                float lakeDepthBlocks = 1.15f + Math.min(6.0f,
+                        1.35f * (float) Math.sqrt(Math.max(0.0f, depthInBlocks)));
+                float targetBed = surface - lakeDepthBlocks * pixelSizeM;
+                float carved = Math.min(finalElevation, targetBed);
+                finalElevation += (carved - finalElevation) * lakeInterior;
+            }
+
             detailedElevation[index] = finalElevation;
         }
     }
 
+    private static float[] localMaximum(float[] values, int height, int width, int radius) {
+        float[] maximum = new float[values.length];
+        for (int row = 0; row < height; row++) {
+            int row0 = Math.max(0, row - radius);
+            int row1 = Math.min(height - 1, row + radius);
+            for (int col = 0; col < width; col++) {
+                int col0 = Math.max(0, col - radius);
+                int col1 = Math.min(width - 1, col + radius);
+                float value = 0.0f;
+                for (int sampleRow = row0; sampleRow <= row1; sampleRow++) {
+                    int offset = sampleRow * width;
+                    for (int sampleCol = col0; sampleCol <= col1; sampleCol++) {
+                        value = Math.max(value, values[offset + sampleCol]);
+                    }
+                }
+                maximum[row * width + col] = value;
+            }
+        }
+        return maximum;
+    }
+
     /**
-     * Repair a single projected dry cell only when two opposite river cells prove that the
-     * same centre line crosses it. This closes rasterisation cuts without dilating every bank.
+     * Gaussian-like field smoothing removes bilinear staircase banks while retaining the native centre-line. Newly
+     * activated fringe cells only receive a water level from neighbours of the same water type.
+     */
+    private static void smoothProjectedHydrologyFields(
+            HydrologyProvider.ProjectedRegion projected,
+            int height,
+            int width) {
+        for (int pass = 0; pass < 2; pass++) {
+            float[] sourceRiver = projected.riverStrength().clone();
+            float[] sourceLake = projected.lakeDepth().clone();
+            float[] sourceSurface = projected.waterSurface().clone();
+            for (int row = 1; row < height - 1; row++) {
+                for (int col = 1; col < width - 1; col++) {
+                    int index = row * width + col;
+                    float riverBlur = gaussian3x3(sourceRiver, row, col, width);
+                    float lakeBlur = gaussian3x3(sourceLake, row, col, width);
+                    float river = Math.max(sourceRiver[index] * 0.82f, riverBlur * 0.94f);
+                    float lake = sourceLake[index] * 0.72f + lakeBlur * 0.28f;
+                    projected.riverStrength()[index] = river;
+                    projected.lakeDepth()[index] = lake;
+
+                    if (!Float.isFinite(sourceSurface[index]) && projectedWaterVisible(river, lake)) {
+                        boolean preferLake = lake >= 0.08f && lake >= river * 1.15f;
+                        float repairedSurface = sameTypeNeighbourSurface(
+                                sourceSurface, sourceRiver, sourceLake, row, col, height, width, preferLake);
+                        if (Float.isFinite(repairedSurface)) {
+                            projected.waterSurface()[index] = repairedSurface;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static float gaussian3x3(float[] values, int row, int col, int width) {
+        int upper = (row - 1) * width + col;
+        int middle = row * width + col;
+        int lower = (row + 1) * width + col;
+        return (values[upper - 1] + values[upper + 1] + values[lower - 1] + values[lower + 1]
+                + 2.0f * (values[upper] + values[middle - 1] + values[middle + 1] + values[lower])
+                + 4.0f * values[middle]) / 16.0f;
+    }
+
+    private static float sameTypeNeighbourSurface(
+            float[] surfaces,
+            float[] river,
+            float[] lake,
+            int row,
+            int col,
+            int height,
+            int width,
+            boolean preferLake) {
+        float sum = 0.0f;
+        float weight = 0.0f;
+        for (int dr = -1; dr <= 1; dr++) {
+            int sampleRow = row + dr;
+            if (sampleRow < 0 || sampleRow >= height) continue;
+            for (int dc = -1; dc <= 1; dc++) {
+                int sampleCol = col + dc;
+                if (sampleCol < 0 || sampleCol >= width || (dr == 0 && dc == 0)) continue;
+                int index = sampleRow * width + sampleCol;
+                if (!Float.isFinite(surfaces[index])) continue;
+                boolean sampleLake = lake[index] >= 0.08f && lake[index] >= river[index] * 1.15f;
+                if (sampleLake != preferLake) continue;
+                float sampleWeight = preferLake ? lake[index] : river[index];
+                if (sampleWeight <= 0.0f) continue;
+                sum += surfaces[index] * sampleWeight;
+                weight += sampleWeight;
+            }
+        }
+        return weight > 0.0f ? sum / weight : Float.NaN;
+    }
+
+    /**
+     * Repair a single projected dry cell only when two opposite river cells prove that the same centre line crosses
+     * it. This closes rasterisation cuts without dilating every bank.
      */
     private static void bridgeProjectedRiverGaps(
             HydrologyProvider.ProjectedRegion projected,
@@ -599,7 +743,6 @@ public final class LocalTerrainProvider {
         if (height < 3 || width < 3) return;
         float[] sourceRiver = projected.riverStrength().clone();
         float[] sourceSurface = projected.waterSurface().clone();
-        float[] sourceAdjusted = projected.adjustedElevation().clone();
         int[][] directions = {
                 {0, -1, 0, 1},
                 {-1, 0, 1, 0},
@@ -611,7 +754,7 @@ public final class LocalTerrainProvider {
         for (int row = 1; row < height - 1; row++) {
             for (int col = 1; col < width - 1; col++) {
                 int index = row * width + col;
-                if (sourceRiver[index] >= 0.018f || projected.lakeDepth()[index] >= 0.08f) continue;
+                if (sourceRiver[index] >= 0.014f || projected.lakeDepth()[index] >= 0.08f) continue;
 
                 int bestA = -1;
                 int bestB = -1;
@@ -619,7 +762,7 @@ public final class LocalTerrainProvider {
                 for (int[] direction : directions) {
                     int a = (row + direction[0]) * width + col + direction[1];
                     int b = (row + direction[2]) * width + col + direction[3];
-                    if (sourceRiver[a] < 0.045f || sourceRiver[b] < 0.045f) continue;
+                    if (sourceRiver[a] < 0.035f || sourceRiver[b] < 0.035f) continue;
                     if (!Float.isFinite(sourceSurface[a]) || !Float.isFinite(sourceSurface[b])) continue;
                     if (Math.abs(sourceSurface[a] - sourceSurface[b]) > maximumSurfaceStep) continue;
                     float strength = Math.min(sourceRiver[a], sourceRiver[b]);
@@ -631,18 +774,89 @@ public final class LocalTerrainProvider {
                 }
                 if (bestA < 0) continue;
 
-                projected.riverStrength()[index] = Math.max(0.10f, bestStrength * 0.80f);
+                projected.riverStrength()[index] = Math.max(0.065f, bestStrength * 0.82f);
                 projected.waterSurface()[index] =
                         (sourceSurface[bestA] + sourceSurface[bestB]) * 0.50f;
-                projected.adjustedElevation()[index] = Math.min(
-                        projected.adjustedElevation()[index],
-                        (sourceAdjusted[bestA] + sourceAdjusted[bestB]) * 0.50f);
             }
         }
     }
 
+    /**
+     * Move a lake-to-river transition one block into the lower channel and deepen that pair of cells. This prevents a
+     * flat lake level from projecting as a tongue above the outlet while preserving an unbroken water path.
+     */
+    private static boolean[] stabilizeProjectedLakeOutlets(
+            HydrologyProvider.ProjectedRegion projected,
+            int height,
+            int width,
+            float pixelSizeM) {
+        boolean[] notch = new boolean[height * width];
+        float[] sourceRiver = projected.riverStrength().clone();
+        float[] sourceLake = projected.lakeDepth().clone();
+        float[] sourceSurface = projected.waterSurface().clone();
+        for (int row = 1; row < height - 1; row++) {
+            for (int col = 1; col < width - 1; col++) {
+                int index = row * width + col;
+                if (!Float.isFinite(sourceSurface[index])) continue;
+                boolean transition = sourceRiver[index] >= 0.012f && sourceLake[index] >= 0.035f;
+                boolean riverAtLakeEdge = sourceRiver[index] >= 0.018f
+                        && sourceLake[index] < 0.08f
+                        && hasLakeNeighbour(sourceLake, row, col, width);
+                if (!transition && !riverAtLakeEdge) continue;
+
+                int lowerRiver = lowestRiverNeighbour(
+                        sourceRiver, sourceLake, sourceSurface, row, col, height, width);
+                if (lowerRiver < 0) continue;
+                notch[index] = true;
+                notch[lowerRiver] = true;
+                projected.lakeDepth()[index] *= 0.20f;
+                projected.riverStrength()[index] = Math.max(projected.riverStrength()[index], 0.055f);
+                float maximumOutletSurface = sourceSurface[lowerRiver] + pixelSizeM * 0.35f;
+                projected.waterSurface()[index] = Math.min(sourceSurface[index], maximumOutletSurface);
+            }
+        }
+        return notch;
+    }
+
+    private static boolean hasLakeNeighbour(float[] lake, int row, int col, int width) {
+        for (int dr = -1; dr <= 1; dr++) {
+            for (int dc = -1; dc <= 1; dc++) {
+                if (dr == 0 && dc == 0) continue;
+                if (lake[(row + dr) * width + col + dc] >= 0.10f) return true;
+            }
+        }
+        return false;
+    }
+
+    private static int lowestRiverNeighbour(
+            float[] river,
+            float[] lake,
+            float[] surface,
+            int row,
+            int col,
+            int height,
+            int width) {
+        int best = -1;
+        float bestSurface = Float.POSITIVE_INFINITY;
+        for (int dr = -1; dr <= 1; dr++) {
+            int sampleRow = row + dr;
+            if (sampleRow < 0 || sampleRow >= height) continue;
+            for (int dc = -1; dc <= 1; dc++) {
+                int sampleCol = col + dc;
+                if (sampleCol < 0 || sampleCol >= width || (dr == 0 && dc == 0)) continue;
+                int index = sampleRow * width + sampleCol;
+                if (river[index] < 0.014f || lake[index] >= 0.08f || !Float.isFinite(surface[index])) continue;
+                if (surface[index] < bestSurface) {
+                    bestSurface = surface[index];
+                    best = index;
+                }
+            }
+        }
+        return best;
+    }
+
     private static boolean projectedWaterVisible(float riverStrength, float lakeDepth) {
-        return riverStrength >= 0.018f || lakeDepth >= 0.08f;
+        return riverStrength >= 0.014f || lakeDepth >= 0.08f;
     }
 
     private static byte encodeProjectedWaterMask(float riverStrength, float lakeDepth) {
@@ -652,8 +866,14 @@ public final class LocalTerrainProvider {
             return (byte) (0x80 | intensity);
         }
         int intensity = Math.max(1, Math.min(127,
-                Math.round(smoothstep(0.018f, 0.20f, riverStrength) * 127.0f)));
+                Math.round(smoothstep(0.014f, 0.18f, riverStrength) * 127.0f)));
         return (byte) intensity;
+    }
+
+    private static float clamp01(float value) {
+        if (value <= 0.0f) return 0.0f;
+        if (value >= 1.0f) return 1.0f;
+        return value;
     }
 
     private static float smoothstep(float edge0, float edge1, float value) {

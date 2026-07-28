@@ -1,9 +1,12 @@
 package com.github.xandergos.terraindiffusionmc.hydrology;
 
+import com.github.xandergos.terraindiffusionmc.biome.TerrainBiomeCatalog;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider.HeightmapData;
 import com.github.xandergos.terraindiffusionmc.world.HeightConverter;
 import net.minecraft.core.BlockPos;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
@@ -12,12 +15,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Integrates canonical fluvial data into Minecraft's block terrain.
+ * Integrates canonical fluvial data into Minecraft's finished surface terrain.
  *
- * <p>The hydrology provider computes rivers and lakes once on the canonical native grid, then projects those fields
- * directly into block space. This class never samples or rasterizes the explorer detail map. It reads the projected
- * block-resolution beds and water surfaces used by the density function and fills the exact river/lake columns before
- * surface rules run.</p>
+ * <p>The native hydrology grid supplies drainage topology and stable water levels. The detailed terrain provider
+ * carves the actual block-space cross-section, then this class replaces only natural terrain in those columns. It is
+ * deliberately invoked after surface rules and before carvers/features: grass cannot survive below the waterline,
+ * frozen surfaces are continuous, and later biome decoration sees the completed river or lake.</p>
  */
 public final class FluvialWaterIntegrator {
     private static final Logger LOG = LoggerFactory.getLogger(FluvialWaterIntegrator.class);
@@ -29,13 +32,7 @@ public final class FluvialWaterIntegrator {
     private FluvialWaterIntegrator() {
     }
 
-    /**
-     * Resolve the first air block above the generated terrain for one column.
-     *
-     * <p>Hydrology elevations are stored in metres and Minecraft terrain is vertically quantized. A shallow channel
-     * can therefore have its bed and water surface collapse to the same Minecraft Y. Only the interior of a water
-     * body may force one full block; a weak projected fringe remains part of the bank.</p>
-     */
+    /** Resolve the first block above the generated river/lake bed for one column. */
     public static int terrainSurfaceY(HeightmapData data, int localZ, int localX) {
         short bedMetres = data.heightmap[localZ][localX];
         int terrainY = HeightConverter.convertToMinecraftHeight(bedMetres);
@@ -75,12 +72,12 @@ public final class FluvialWaterIntegrator {
     }
 
     /**
-     * Fill canonical river/lake water in one completed noise chunk.
+     * Complete river/lake columns after surface rules and before carvers and biome features.
      *
-     * <p>This method is called from the noise-generator future before the SURFACE stage. Surface rules and later
-     * freezing features therefore see actual water blocks, while structures and non-air terrain remain untouched.</p>
+     * <p>Only air, fluids, plants and natural terrain are replaced. This keeps non-terrain blocks intact while still
+     * removing grass, dirt shelves and one-block obstructions from the navigable channel.</p>
      */
-    public static ChunkAccess applyToNoiseChunk(
+    public static void applyAfterSurface(
             ChunkAccess chunk,
             int minBuildY,
             int maxBuildYExclusive,
@@ -91,6 +88,17 @@ public final class FluvialWaterIntegrator {
         } catch (RuntimeException exception) {
             LOG.error("Failed to integrate fluvial water in chunk {}", chunk.getPos(), exception);
         }
+    }
+
+    /** Kept for binary/source compatibility with older version adapters. */
+    @Deprecated
+    public static ChunkAccess applyToNoiseChunk(
+            ChunkAccess chunk,
+            int minBuildY,
+            int maxBuildYExclusive,
+            BlockStateSetter blockStateSetter
+    ) {
+        applyAfterSurface(chunk, minBuildY, maxBuildYExclusive, blockStateSetter);
         return chunk;
     }
 
@@ -117,12 +125,12 @@ public final class FluvialWaterIntegrator {
         if (data == null || data.heightmap == null || data.riverWaterSurface == null) {
             return;
         }
-
         if (maxBuildYExclusive <= minBuildY) {
             return;
         }
 
         Heightmap worldSurface = chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE_WG);
+        Heightmap oceanFloor = chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR_WG);
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
 
         for (int localChunkZ = 0; localChunkZ < 16; localChunkZ++) {
@@ -143,16 +151,39 @@ public final class FluvialWaterIntegrator {
                 int lastWaterY = Math.min(maxBuildYExclusive - 1, waterTopExclusive - 1);
                 if (firstWaterY > lastWaterY) continue;
 
+                short biomeIndex = biomeIndex(data, localDataZ, localDataX);
+                boolean frozen = biomeIndex == TerrainBiomeCatalog.FROZEN_RIVER;
+                boolean lake = isLake(data, localDataZ, localDataX);
                 boolean shoreline = isShoreline(data, localDataZ, localDataX);
+
+                // Surface rules may have put grass/dirt directly below the projected water. Replace the top part of the
+                // bed with stable fluvial material, but never overwrite a non-natural structure block.
+                int bedY = firstWaterY - 1;
+                BlockState bedState = riverbedState(worldX, worldZ, biomeIndex, lake);
+                for (int depth = 0; depth < 3; depth++) {
+                    int y = bedY - depth;
+                    if (y < minBuildY || y >= maxBuildYExclusive) continue;
+                    pos.set(worldX, y, worldZ);
+                    BlockState current = chunk.getBlockState(pos);
+                    if (!isReplaceableRiverbed(current)) break;
+                    blockStateSetter.setBlockState(chunk, pos, bedState);
+                    oceanFloor.update(localChunkX, y, localChunkZ, bedState);
+                    worldSurface.update(localChunkX, y, localChunkZ, bedState);
+                }
+
                 for (int y = firstWaterY; y <= lastWaterY; y++) {
                     pos.set(worldX, y, worldZ);
                     BlockState current = chunk.getBlockState(pos);
-                    if (current.isAir()) {
-                        blockStateSetter.setBlockState(chunk, pos, WATER);
-                        worldSurface.update(localChunkX, y, localChunkZ, WATER);
-                        if (shoreline || y == lastWaterY) {
-                            chunk.markPosForPostprocessing(pos);
-                        }
+                    if (!isReplaceableByWater(current)) continue;
+
+                    BlockState state = frozen && y == lastWaterY
+                            ? frozenSurfaceState(worldX, y, worldZ)
+                            : WATER;
+                    blockStateSetter.setBlockState(chunk, pos, state);
+                    worldSurface.update(localChunkX, y, localChunkZ, state);
+                    oceanFloor.update(localChunkX, y, localChunkZ, state);
+                    if (y == lastWaterY || shoreline) {
+                        chunk.markPosForPostprocessing(pos);
                     }
                 }
             }
@@ -163,6 +194,87 @@ public final class FluvialWaterIntegrator {
     @FunctionalInterface
     public interface BlockStateSetter {
         void setBlockState(ChunkAccess chunk, BlockPos pos, BlockState state);
+    }
+
+    private static short biomeIndex(HeightmapData data, int localZ, int localX) {
+        if (data.biomeIndexes == null) return TerrainBiomeCatalog.RIVER;
+        return data.biomeIndexes[localZ][localX];
+    }
+
+    private static BlockState riverbedState(int worldX, int worldZ, short biomeIndex, boolean lake) {
+        if (biomeIndex == TerrainBiomeCatalog.DESERT) {
+            return Blocks.SAND.defaultBlockState();
+        }
+        if (biomeIndex == TerrainBiomeCatalog.BADLANDS
+                || biomeIndex == TerrainBiomeCatalog.ERODED_BADLANDS
+                || biomeIndex == TerrainBiomeCatalog.WOODED_BADLANDS) {
+            return Blocks.RED_SAND.defaultBlockState();
+        }
+
+        int variation = Math.floorMod(coordinateHash(worldX, 0, worldZ), 16);
+        if (lake) {
+            return variation < 6 ? Blocks.CLAY.defaultBlockState() : Blocks.GRAVEL.defaultBlockState();
+        }
+        if (variation < 10) return Blocks.GRAVEL.defaultBlockState();
+        if (variation < 14) return Blocks.SAND.defaultBlockState();
+        return Blocks.CLAY.defaultBlockState();
+    }
+
+    private static BlockState frozenSurfaceState(int worldX, int y, int worldZ) {
+        int variation = Math.floorMod(coordinateHash(worldX, y, worldZ), 100);
+        if (variation < 5) return Blocks.BLUE_ICE.defaultBlockState();
+        if (variation < 26) return Blocks.PACKED_ICE.defaultBlockState();
+        return Blocks.ICE.defaultBlockState();
+    }
+
+    private static boolean isReplaceableByWater(BlockState state) {
+        return state.isAir()
+                || state.getFluidState().is(FluidTags.WATER)
+                || isNaturalTerrain(state)
+                || state.is(Blocks.SNOW)
+                || state.is(Blocks.ICE)
+                || state.is(Blocks.PACKED_ICE)
+                || state.is(Blocks.BLUE_ICE)
+                || state.is(Blocks.SEAGRASS)
+                || state.is(Blocks.TALL_SEAGRASS)
+                || state.is(Blocks.KELP)
+                || state.is(Blocks.KELP_PLANT);
+    }
+
+    private static boolean isReplaceableRiverbed(BlockState state) {
+        return isNaturalTerrain(state)
+                || state.is(Blocks.GRASS_BLOCK)
+                || state.is(Blocks.MYCELIUM)
+                || state.is(Blocks.PODZOL)
+                || state.is(Blocks.MOSS_BLOCK);
+    }
+
+    private static boolean isNaturalTerrain(BlockState state) {
+        return state.is(BlockTags.DIRT)
+                || state.is(BlockTags.BASE_STONE_OVERWORLD)
+                || state.is(BlockTags.TERRACOTTA)
+                || state.is(Blocks.GRASS_BLOCK)
+                || state.is(Blocks.MYCELIUM)
+                || state.is(Blocks.PODZOL)
+                || state.is(Blocks.MOSS_BLOCK)
+                || state.is(Blocks.MUD)
+                || state.is(Blocks.PACKED_MUD)
+                || state.is(Blocks.CLAY)
+                || state.is(Blocks.GRAVEL)
+                || state.is(Blocks.SAND)
+                || state.is(Blocks.RED_SAND)
+                || state.is(Blocks.SANDSTONE)
+                || state.is(Blocks.RED_SANDSTONE)
+                || state.is(Blocks.SNOW_BLOCK);
+    }
+
+    private static int coordinateHash(int x, int y, int z) {
+        int hash = x * 0x1f1f1f1f ^ z * 0x5f356495 ^ y * 0x6c8e9cf5;
+        hash ^= hash >>> 16;
+        hash *= 0x7feb352d;
+        hash ^= hash >>> 15;
+        hash *= 0x846ca68b;
+        return hash ^ (hash >>> 16);
     }
 
     private static boolean hasFluvialWater(HeightmapData data, int localZ, int localX) {
@@ -176,11 +288,7 @@ public final class FluvialWaterIntegrator {
         return data.riverWater[localZ][localX] & 0x7F;
     }
 
-    private static int projectedWaterY(
-            HeightmapData data,
-            int localZ,
-            int localX,
-            short waterMetres) {
+    private static int projectedWaterY(HeightmapData data, int localZ, int localX, short waterMetres) {
         int waterY = HeightConverter.convertToMinecraftHeight(waterMetres);
         if (isLake(data, localZ, localX)) {
             waterY -= LAKE_SURFACE_LOWERING_BLOCKS;

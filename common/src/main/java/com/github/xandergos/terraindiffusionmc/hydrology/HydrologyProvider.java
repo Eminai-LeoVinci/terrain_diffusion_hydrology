@@ -38,7 +38,7 @@ public final class HydrologyProvider {
     private static final Logger LOG = LoggerFactory.getLogger(HydrologyProvider.class);
 
     /** Increment when generated hydrology, typed water encoding or projection semantics change. */
-    private static final int ALGORITHM_VERSION = 5;
+    private static final int ALGORITHM_VERSION = 8;
     private static final int DISK_FORMAT_VERSION = 2;
     private static final int DISK_MAGIC = 0x54444859; // TDHY
     /** Keeps the initial explorer viewport centred on a canonical grid boundary-compatible origin. */
@@ -368,29 +368,66 @@ public final class HydrologyProvider {
         riverOut[outputIndex] = river;
         lakeOut[outputIndex] = lake;
 
-        float surfaceWeight = 0.0f;
-        float surfaceSum = 0.0f;
-        float[] weights = {w00, w01, w10, w11};
-        int[] indexes = {i00, i01, i10, i11};
-        byte[] fields = {f00, f01, f10, f11};
-        for (int corner = 0; corner < 4; corner++) {
-            short encodedSurface = nativeRegion.waterSurface[indexes[corner]];
-            if (encodedSurface == HeightmapData.NO_FLUVIAL_WATER) continue;
-            int intensityBits = fields[corner] & 0x7F;
-            if (intensityBits == 0) continue;
-            float weight = weights[corner] * (intensityBits / 127.0f);
-            surfaceWeight += weight;
-            surfaceSum += encodedSurface * weight;
-        }
+        // Interpolate river and lake levels separately. Blending a high lake spill level into the first outlet
+        // blocks creates the characteristic raised water tongue, even when the channel bed is correct.
+        float riverSurface = weightedTypedSurface(nativeRegion, false,
+                i00, i01, i10, i11, w00, w01, w10, w11);
+        float lakeSurface = weightedTypedSurface(nativeRegion, true,
+                i00, i01, i10, i11, w00, w01, w10, w11);
 
-        if ((lake > 0.02f || river > 0.005f) && surfaceWeight > 0.0f) {
-            // Blend all locally contributing surfaces with comparable encoded intensities.
-            // Giving any tiny lake contribution absolute priority projected the lake spill
-            // level into the outlet river and produced a raised tongue of water.
-            surfaceOut[outputIndex] = surfaceSum / surfaceWeight;
+        if (lake >= 0.08f && lake >= river * 1.20f && Float.isFinite(lakeSurface)) {
+            surfaceOut[outputIndex] = lakeSurface;
+        } else if (river > 0.003f && Float.isFinite(riverSurface)) {
+            surfaceOut[outputIndex] = riverSurface;
+        } else if (lake > 0.02f && Float.isFinite(lakeSurface)) {
+            surfaceOut[outputIndex] = lakeSurface;
         } else {
             surfaceOut[outputIndex] = Float.NaN;
         }
+    }
+
+    private static float weightedTypedSurface(
+            HydrologyRegion nativeRegion,
+            boolean lake,
+            int i00,
+            int i01,
+            int i10,
+            int i11,
+            float w00,
+            float w01,
+            float w10,
+            float w11) {
+        float sum = 0.0f;
+        float weightSum = 0.0f;
+        for (int corner = 0; corner < 4; corner++) {
+            int index;
+            float interpolationWeight;
+            if (corner == 0) {
+                index = i00;
+                interpolationWeight = w00;
+            } else if (corner == 1) {
+                index = i01;
+                interpolationWeight = w01;
+            } else if (corner == 2) {
+                index = i10;
+                interpolationWeight = w10;
+            } else {
+                index = i11;
+                interpolationWeight = w11;
+            }
+
+            int field = nativeRegion.waterField[index] & 0xFF;
+            boolean fieldIsLake = (field & 0x80) != 0;
+            if (fieldIsLake != lake) continue;
+            int intensity = field & 0x7F;
+            if (intensity == 0) continue;
+            short encodedSurface = nativeRegion.waterSurface[index];
+            if (encodedSurface == HeightmapData.NO_FLUVIAL_WATER) continue;
+            float weight = interpolationWeight * (intensity / 127.0f);
+            sum += encodedSurface * weight;
+            weightSum += weight;
+        }
+        return weightSum > 0.0f ? sum / weightSum : Float.NaN;
     }
 
     private short[] projectNearestBiomes(long seed, int i1, int j1, int i2, int j2, int scale) {
