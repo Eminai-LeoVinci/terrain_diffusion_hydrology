@@ -72,7 +72,6 @@ public final class SyntheticMapFactory {
     private static synchronized void loadDataIfNeeded() {
         if (dataLoaded) return;
         try {
-            ModelAssetManager.ensureAssetsReady();
             Path pipelineDataPath = ModelAssetManager.resolveAssetPath("pipeline_data.json");
             try (Reader reader = Files.newBufferedReader(pipelineDataPath, StandardCharsets.UTF_8)) {
             JsonObject data = new Gson().fromJson(reader, JsonObject.class);

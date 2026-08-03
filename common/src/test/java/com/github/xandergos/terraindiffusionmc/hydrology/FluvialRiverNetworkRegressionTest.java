@@ -23,7 +23,13 @@ public final class FluvialRiverNetworkRegressionTest {
         flatlandHeadwatersAreClampedButWetlandsAreNot();
         desertsCannotStartRivers();
         establishedRiversCrossDeserts();
-        desertLakeReductionKeepsLargeOutletLakes();
+        importedCatchmentsCrossDryLocalWindows();
+        broadDownstreamChannelsRemainBroad();
+        centerlineRemainsContinuousAndSmoothed();
+        spillingLakeDoesNotBypassChannelThresholds();
+        climateBalanceControlsLakeOutlets();
+        warmClimateLossIsContinuous();
+        connectedLakeUsesOneWaterPlane();
         System.out.println("FluvialRiverNetwork regression smoke test passed.");
     }
 
@@ -81,27 +87,169 @@ public final class FluvialRiverNetworkRegressionTest {
                 "Large channels do not carve a navigable centre bed");
     }
 
-    private static void desertLakeReductionKeepsLargeOutletLakes() {
-        short[] desert = filledBiomes(TerrainBiomeCatalog.DESERT);
+    private static void importedCatchmentsCrossDryLocalWindows() {
+        float[] externalRunoff = new float[CELLS];
+        externalRunoff[2 * WIDTH + WIDTH / 2] = 24.0f;
+        byte[] desertClasses = new byte[CELLS];
+        Arrays.fill(desertClasses, FluvialRiverNetwork.HYDROLOGY_CLASS_DESERT);
+        FluvialRiverNetwork.RiverResult result = FluvialRiverNetwork.buildWithClasses(
+                0, 0, gentlePlane(), climate(34.0f, 160.0f, 85.0f), desertClasses, externalRunoff,
+                HEIGHT, WIDTH, PIXEL_SIZE_METRES);
+        require(countVisibleRiver(result, null, (short) -1) > 0,
+                "An established macro catchment disappeared inside a dry local window");
+    }
 
-        float[] smallBasin = new float[CELLS];
-        Arrays.fill(smallBasin, 130.0f);
-        for (int row = 44; row < 51; row++) {
-            for (int col = 44; col < 51; col++) {
-                smallBasin[row * WIDTH + col] = 118.0f;
+
+    private static void broadDownstreamChannelsRemainBroad() {
+        float[] elevation = new float[CELLS];
+        short[] biomes = new short[CELLS];
+        for (int row = 0; row < HEIGHT; row++) {
+            for (int col = 0; col < WIDTH; col++) {
+                int index = row * WIDTH + col;
+                elevation[index] = 1_200.0f - row * 4.0f + Math.abs(col - WIDTH / 2) * 7.0f;
+                biomes[index] = row < 45 ? TerrainBiomeCatalog.PLAINS : TerrainBiomeCatalog.DESERT;
             }
         }
-        smallBasin[47 * WIDTH + 47] = 110.0f;
-        FluvialRiverNetwork.RiverResult small = FluvialRiverNetwork.build(
-                0, 0, smallBasin, wetClimate(2_200.0f), desert,
+        FluvialRiverNetwork.RiverResult result = FluvialRiverNetwork.build(
+                0, 0, elevation, wetClimate(2_200.0f), biomes,
                 HEIGHT, WIDTH, PIXEL_SIZE_METRES);
-        require(countVisibleLake(small) == 0, "A small desert depression survived lake reduction");
+        require(maximumVisibleRiverWidth(result) >= 20,
+                "Large downstream channels lost their broad river profile");
+    }
 
-        float[] largeBasin = new float[CELLS];
-        Arrays.fill(largeBasin, 160.0f);
+    private static void centerlineRemainsContinuousAndSmoothed() {
+        float[] elevation = new float[CELLS];
+        short[] biomes = filledBiomes(TerrainBiomeCatalog.JUNGLE);
+        for (int row = 0; row < HEIGHT; row++) {
+            for (int col = 0; col < WIDTH; col++) {
+                elevation[row * WIDTH + col] = 1_250.0f - row * 4.2f
+                        + Math.abs(col - WIDTH / 2) * 7.5f;
+            }
+        }
+        FluvialRiverNetwork.RiverResult result = FluvialRiverNetwork.build(
+                0, 0, elevation, wetClimate(2_300.0f), biomes,
+                HEIGHT, WIDTH, PIXEL_SIZE_METRES);
+
+        int longestRowRun = 0;
+        int currentRowRun = 0;
+        int smoothRows = 0;
+        for (int row = 0; row < HEIGHT; row++) {
+            float maximum = 0.0f;
+            int distinctStrengths = 0;
+            int[] strengthBits = new int[WIDTH];
+            for (int col = 0; col < WIDTH; col++) {
+                float strength = result.riverStrength()[row * WIDTH + col];
+                maximum = Math.max(maximum, strength);
+                if (strength < 0.018f) continue;
+                int bits = Float.floatToIntBits(strength);
+                boolean seen = false;
+                for (int index = 0; index < distinctStrengths; index++) {
+                    if (strengthBits[index] == bits) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) strengthBits[distinctStrengths++] = bits;
+            }
+            if (maximum >= 0.10f) {
+                currentRowRun++;
+                longestRowRun = Math.max(longestRowRun, currentRowRun);
+            } else {
+                currentRowRun = 0;
+            }
+            if (distinctStrengths >= 4) smoothRows++;
+        }
+        require(longestRowRun >= HEIGHT / 2,
+                "The smoothed river centerline contains a long downstream gap");
+        require(smoothRows >= 8,
+                "River cross-sections lost their smooth center-to-bank gradient");
+    }
+
+    private static void spillingLakeDoesNotBypassChannelThresholds() {
+        float[] basin = testBasin();
+        short[] jungle = filledBiomes(TerrainBiomeCatalog.JUNGLE);
+        FluvialRiverNetwork.RiverResult result = FluvialRiverNetwork.build(
+                0, 0, basin, climate(24.0f, 2_200.0f, 20.0f), jungle,
+                HEIGHT, WIDTH, 10.0f);
+        require(countVisibleLake(result) > 0,
+                "The low-runoff spillway fixture produced no visible lake");
+        require(countVisibleRiver(result, null, (short) -1) == 0,
+                "A spilling lake bypassed normal channel flow and length thresholds");
+    }
+
+    private static void connectedLakeUsesOneWaterPlane() {
+        float[] basin = testBasin();
+        short[] jungle = filledBiomes(TerrainBiomeCatalog.JUNGLE);
+        FluvialRiverNetwork.RiverResult result = FluvialRiverNetwork.build(
+                0, 0, basin, climate(28.0f, 2_200.0f, 30.0f), jungle,
+                HEIGHT, WIDTH, PIXEL_SIZE_METRES);
+        int expectedSurface = Integer.MIN_VALUE;
+        int lakeCells = 0;
+        for (int index = 0; index < CELLS; index++) {
+            if (result.lakeDepth()[index] < 0.75f) continue;
+            lakeCells++;
+            int surface = Math.round(result.waterSurface()[index]);
+            if (expectedSurface == Integer.MIN_VALUE) expectedSurface = surface;
+            require(surface == expectedSurface,
+                    "A connected lake was assigned more than one water plane");
+        }
+        require(lakeCells > 0, "The lake continuity fixture produced no lake");
+    }
+
+    private static void climateBalanceControlsLakeOutlets() {
+        float[] basin = testBasin();
+
+        short[] desert = filledBiomes(TerrainBiomeCatalog.DESERT);
+        FluvialRiverNetwork.RiverResult arid = FluvialRiverNetwork.build(
+                0, 0, basin, climate(35.0f, 180.0f, 90.0f), desert,
+                HEIGHT, WIDTH, PIXEL_SIZE_METRES);
+        int aridLakeCells = countVisibleLake(arid);
+        require(aridLakeCells > 0, "A deep arid basin lost all retained water");
+        require(countVisibleRiver(arid, null, (short) -1) == 0,
+                "An endorheic arid lake forced a phantom outlet river");
+
+        short[] jungle = filledBiomes(TerrainBiomeCatalog.JUNGLE);
+        FluvialRiverNetwork.RiverResult humid = FluvialRiverNetwork.build(
+                0, 0, basin, climate(28.0f, 2_200.0f, 30.0f), jungle,
+                HEIGHT, WIDTH, PIXEL_SIZE_METRES);
+        int humidLakeCells = countVisibleLake(humid);
+        require(humidLakeCells > aridLakeCells * 2,
+                "Warm arid and warm humid basins retain nearly the same lake area");
+        require(countVisibleRiver(humid, null, (short) -1) > 0,
+                "A humid lake reaching its spillway did not create an outlet channel");
+    }
+
+    private static void warmClimateLossIsContinuous() {
+        float temperateRunoff = FluvialRiverNetwork.warmClimateRunoffRetention(
+                12.0f, 900.0f, 35.0f);
+        float humidTropicalRunoff = FluvialRiverNetwork.warmClimateRunoffRetention(
+                34.0f, 2_200.0f, 30.0f);
+        float aridTropicalRunoff = FluvialRiverNetwork.warmClimateRunoffRetention(
+                34.0f, 180.0f, 90.0f);
+        require(temperateRunoff == 1.0f,
+                "Temperate runoff was reduced by the warm-climate policy");
+        require(aridTropicalRunoff < humidTropicalRunoff,
+                "Hot dry and hot humid catchments retain the same runoff");
+        require(humidTropicalRunoff < temperateRunoff,
+                "Hot humid catchments received no evaporative reduction");
+
+        float coldDryLakeLoss = FluvialRiverNetwork.warmClimateLakeEvaporationLoss(
+                4.0f, 180.0f, 90.0f);
+        float hotDryLakeLoss = FluvialRiverNetwork.warmClimateLakeEvaporationLoss(
+                34.0f, 180.0f, 90.0f);
+        require(coldDryLakeLoss == 0.0f,
+                "Cold dry basins were treated as hot evaporating lakes");
+        require(hotDryLakeLoss > 0.75f,
+                "Hot dry lake evaporation is still too weak");
+    }
+
+
+    private static float[] testBasin() {
+        float[] basin = new float[CELLS];
+        Arrays.fill(basin, 160.0f);
         for (int row = 1; row < HEIGHT - 1; row++) {
             for (int col = 1; col < WIDTH - 1; col++) {
-                largeBasin[row * WIDTH + col] = 140.0f + row * 0.05f;
+                basin[row * WIDTH + col] = 140.0f + row * 0.05f;
             }
         }
         for (int row = 25; row < 70; row++) {
@@ -109,7 +257,7 @@ public final class FluvialRiverNetworkRegressionTest {
                 float dr = row - 47.0f;
                 float dc = col - 47.0f;
                 if (dr * dr + dc * dc < 400.0f) {
-                    largeBasin[row * WIDTH + col] = 105.0f
+                    basin[row * WIDTH + col] = 105.0f
                             + (float) Math.sqrt(dr * dr + dc * dc) * 0.15f;
                 }
             }
@@ -119,16 +267,25 @@ public final class FluvialRiverNetworkRegressionTest {
             int col = 47 + step / 2;
             if (row < HEIGHT && col < WIDTH) {
                 int index = row * WIDTH + col;
-                largeBasin[index] = Math.min(largeBasin[index], 119.0f - step * 0.5f);
+                basin[index] = Math.min(basin[index], 119.0f - step * 0.5f);
             }
         }
+        return basin;
+    }
 
-        FluvialRiverNetwork.RiverResult large = FluvialRiverNetwork.build(
-                0, 0, largeBasin, wetClimate(2_200.0f), desert,
-                HEIGHT, WIDTH, PIXEL_SIZE_METRES);
-        require(countVisibleLake(large) > 0, "A large desert lake was incorrectly removed");
-        require(countVisibleRiver(large, null, (short) -1) > 0,
-                "A large desert lake with an outlet did not create an outlet channel");
+    private static int maximumVisibleRiverWidth(FluvialRiverNetwork.RiverResult result) {
+        int maximum = 0;
+        for (int row = 0; row < HEIGHT; row++) {
+            int run = 0;
+            for (int col = 0; col < WIDTH; col++) {
+                if (result.riverStrength()[row * WIDTH + col] >= 0.018f) {
+                    maximum = Math.max(maximum, ++run);
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        return maximum;
     }
 
     private static float[] gentlePlane() {
@@ -142,12 +299,16 @@ public final class FluvialRiverNetworkRegressionTest {
     }
 
     private static float[] wetClimate(float precipitationMm) {
+        return climate(10.0f, precipitationMm, 40.0f);
+    }
+
+    private static float[] climate(float temperatureC, float precipitationMm, float precipitationCv) {
         float[] climate = new float[5 * CELLS];
         for (int index = 0; index < CELLS; index++) {
-            climate[index] = 10.0f;
+            climate[index] = temperatureC;
             climate[CELLS + index] = 0.8f;
             climate[2 * CELLS + index] = precipitationMm;
-            climate[3 * CELLS + index] = 40.0f;
+            climate[3 * CELLS + index] = precipitationCv;
         }
         return climate;
     }

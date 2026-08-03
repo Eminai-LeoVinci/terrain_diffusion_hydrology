@@ -9,112 +9,89 @@ import net.minecraft.util.KeyDispatchDataCodec;
 import net.minecraft.world.level.levelgen.DensityFunction;
 
 public class TerrainDiffusionDensityFunction implements DensityFunction {
-    /**
-     * Vertical density falloff around the generated terrain surface.
-     *
-     * <p>Do not return a hard +/-1 step: vanilla structure terrain adaptation
-     * (beardifier) needs a signed-distance-like density near the surface so it
-     * can fill small gaps under structures instead of leaving villages hanging
-     * in the air.</p>
-     */
-    private static final double SURFACE_DENSITY_FALLOFF_BLOCKS = 16.0;
+    private static final ThreadLocal<FillContext> LAST_TILE = ThreadLocal.withInitial(FillContext::new);
+
     public static final MapCodec<TerrainDiffusionDensityFunction> CODEC =
             MapCodec.unit(TerrainDiffusionDensityFunction::new);
-
-    public static final KeyDispatchDataCodec<TerrainDiffusionDensityFunction> CODEC_HOLDER = KeyDispatchDataCodec.of(CODEC);
+    public static final KeyDispatchDataCodec<TerrainDiffusionDensityFunction> CODEC_HOLDER =
+            KeyDispatchDataCodec.of(CODEC);
 
     @Override
     public double compute(DensityFunction.FunctionContext context) {
         int x = context.blockX();
         int z = context.blockZ();
-        int y = context.blockY();
+        FillContext tile = LAST_TILE.get();
+        tile.update(x, z);
+        HeightmapData data = tile.data;
+        if (data == null || data.heightmap == null) return 1.0;
 
-        int tileSize = TerrainDiffusionConfig.tileSize();
-        int tileShift = Integer.numberOfTrailingZeros(tileSize);
+        int localX = clamp(x - tile.blockStartX, data.width);
+        int localZ = clamp(z - tile.blockStartZ, data.height);
+        return terrainSignedDensity(FluvialWaterIntegrator.terrainSurfaceY(data, localZ, localX), context.blockY());
+    }
 
-        int tileX = x >> tileShift;
-        int tileZ = z >> tileShift;
-
-        int blockStartX = tileX << tileShift;
-        int blockStartZ = tileZ << tileShift;
-        int blockEndX = blockStartX + tileSize;
-        int blockEndZ = blockStartZ + tileSize;
-
-        HeightmapData data = LocalTerrainProvider.getInstance().fetchHeightmap(blockStartZ, blockStartX, blockEndZ, blockEndX);
-        if (data == null || data.heightmap == null) {
-            return 1.0;
-        }
-
-        int localX = Math.max(0, Math.min(data.width  - 1, x - blockStartX));
-        int localZ = Math.max(0, Math.min(data.height - 1, z - blockStartZ));
-
-        int targetHeight = FluvialWaterIntegrator.terrainSurfaceY(data, localZ, localX);
-        return terrainSignedDensity(targetHeight, y);
+    private static int clamp(int coordinate, int size) {
+        if (coordinate < 0) return 0;
+        if (coordinate >= size) return size - 1;
+        return coordinate;
     }
 
     private static double terrainSignedDensity(int targetHeight, int y) {
-        double distanceToSurface = targetHeight - y - 0.5;
-        double density = distanceToSurface / SURFACE_DENSITY_FALLOFF_BLOCKS;
-        if (density < -1.0) return -1.0;
-        if (density > 1.0) return 1.0;
-        return density;
+        return SolidTerrainDensity.sample(targetHeight, y);
     }
 
     private static final class FillContext {
-        int blockStartX, blockStartZ, blockEndX, blockEndZ;
+        int blockStartX;
+        int blockStartZ;
+        int blockEndX;
+        int blockEndZ;
+        long cacheEpoch = Long.MIN_VALUE;
+        boolean initialized;
         HeightmapData data;
 
         void update(int x, int z) {
-            if (x < blockStartX || x >= blockEndX) this.init(x, z);
-            if (z < blockStartZ || z >= blockEndZ) this.init(x, z);
+            long currentEpoch = LocalTerrainProvider.cacheEpoch();
+            if (!initialized || cacheEpoch != currentEpoch
+                    || x < blockStartX || x >= blockEndX
+                    || z < blockStartZ || z >= blockEndZ) {
+                init(x, z, currentEpoch);
+            }
         }
 
-        void init(int x, int z) {
+        void init(int x, int z, long currentEpoch) {
             int tileSize = TerrainDiffusionConfig.tileSize();
-            int tileShift = Integer.numberOfTrailingZeros(tileSize);
-
+            int tileShift = TerrainDiffusionConfig.tileShift();
             int tileX = x >> tileShift;
             int tileZ = z >> tileShift;
-
-            this.blockStartX = tileX << tileShift;
-            this.blockStartZ = tileZ << tileShift;
-            this.blockEndX = blockStartX + tileSize;
-            this.blockEndZ = blockStartZ + tileSize;
-
-            this.data = LocalTerrainProvider.getInstance()
-                .fetchHeightmap(blockStartZ, blockStartX, blockEndZ, blockEndX);
+            blockStartX = tileX << tileShift;
+            blockStartZ = tileZ << tileShift;
+            blockEndX = blockStartX + tileSize;
+            blockEndZ = blockStartZ + tileSize;
+            data = LocalTerrainProvider.getInstance()
+                    .fetchHeightmap(blockStartZ, blockStartX, blockEndZ, blockEndX);
+            cacheEpoch = currentEpoch;
+            initialized = true;
         }
     }
 
     @Override
     public void fillArray(double[] densities, DensityFunction.ContextProvider applier) {
         if (densities.length == 0) return;
-
-        FillContext ctx = new FillContext();
-        DensityFunction.FunctionContext pos = applier.forIndex(0);
-        int x = pos.blockX();
-        int z = pos.blockZ();
-        int y = pos.blockY();
-        ctx.init(x, z);
-
-        for (int i = 0; i < densities.length; i++) {
-            pos = applier.forIndex(i);
-            x = pos.blockX();
-            z = pos.blockZ();
-            y = pos.blockY();
-            ctx.update(x, z);
-
-            HeightmapData data = ctx.data;
+        FillContext tile = LAST_TILE.get();
+        for (int index = 0; index < densities.length; index++) {
+            DensityFunction.FunctionContext position = applier.forIndex(index);
+            int x = position.blockX();
+            int z = position.blockZ();
+            tile.update(x, z);
+            HeightmapData data = tile.data;
             if (data == null || data.heightmap == null) {
-                densities[i] = 1.0;
+                densities[index] = 1.0;
                 continue;
             }
-
-            int localX = Math.max(0, Math.min(data.width  - 1, x - ctx.blockStartX));
-            int localZ = Math.max(0, Math.min(data.height - 1, z - ctx.blockStartZ));
-
-            int targetHeight = FluvialWaterIntegrator.terrainSurfaceY(data, localZ, localX);
-            densities[i] = terrainSignedDensity(targetHeight, y);
+            int localX = clamp(x - tile.blockStartX, data.width);
+            int localZ = clamp(z - tile.blockStartZ, data.height);
+            densities[index] = terrainSignedDensity(
+                    FluvialWaterIntegrator.terrainSurfaceY(data, localZ, localX), position.blockY());
         }
     }
 

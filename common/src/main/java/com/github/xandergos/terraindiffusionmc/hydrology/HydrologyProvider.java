@@ -2,7 +2,10 @@ package com.github.xandergos.terraindiffusionmc.hydrology;
 
 import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider.HeightmapData;
+import com.github.xandergos.terraindiffusionmc.pipeline.ModelAssetManager;
 import com.github.xandergos.terraindiffusionmc.platform.PlatformPaths;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceStage;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceTelemetry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -18,13 +21,20 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Native-resolution canonical hydrology shared by the explorer and Minecraft world generation.
@@ -38,7 +48,7 @@ public final class HydrologyProvider {
     private static final Logger LOG = LoggerFactory.getLogger(HydrologyProvider.class);
 
     /** Increment when generated hydrology, typed water encoding or projection semantics change. */
-    private static final int ALGORITHM_VERSION = 8;
+    private static final int ALGORITHM_VERSION = 10;
     private static final int DISK_FORMAT_VERSION = 2;
     private static final int DISK_MAGIC = 0x54444859; // TDHY
     /** Keeps the initial explorer viewport centred on a canonical grid boundary-compatible origin. */
@@ -51,6 +61,16 @@ public final class HydrologyProvider {
         return thread;
     });
     private static final Set<Path> PENDING_DISK_WRITES = ConcurrentHashMap.newKeySet();
+    private static volatile ExecutorService tileExecutor = createTileExecutor();
+
+    private static ExecutorService createTileExecutor() {
+        return Executors.newFixedThreadPool(TerrainDiffusionConfig.hydrologyWorkerThreads(), runnable -> {
+            Thread thread = new Thread(runnable, "terrain-diffusion-hydrology-worker");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+    private static final AtomicBoolean DISK_WRITE_CONFIRMED = new AtomicBoolean();
 
     @FunctionalInterface
     public interface TileGenerator {
@@ -66,26 +86,96 @@ public final class HydrologyProvider {
     private final int maxEntries;
     private final long maxBytes;
     private final boolean diskCacheEnabled;
+    private final long diskCacheMaxBytes;
     private final Path diskCacheRoot;
+    private final Path diskCleanupRoot;
+    private final AtomicBoolean diskCleanupScheduled = new AtomicBoolean();
+    private final ConcurrentHashMap<TileKey, CompletableFuture<HydrologyTile>> pendingTiles = new ConcurrentHashMap<>();
+    private final Semaphore inFlightBudget = new Semaphore(TerrainDiffusionConfig.hydrologyMaxInFlight());
 
     /** Access-ordered map, guarded by this instance. */
     private final LinkedHashMap<TileKey, HydrologyTile> cache = new LinkedHashMap<>(16, 0.75f, true);
     private long retainedBytes;
 
     public HydrologyProvider(TileGenerator generator) {
+        this(
+                generator,
+                TerrainDiffusionConfig.hydrologyTileSize(),
+                TerrainDiffusionConfig.hydrologyAnalysisHalo(),
+                TerrainDiffusionConfig.hydrologyCacheMaxEntries(),
+                TerrainDiffusionConfig.hydrologyCacheMaxBytes(),
+                TerrainDiffusionConfig.hydrologyDiskCacheEnabled(),
+                TerrainDiffusionConfig.hydrologyDiskCacheMaxBytes(),
+                defaultDiskCacheRoot(
+                        TerrainDiffusionConfig.hydrologyDiskCacheNamespace(),
+                        TerrainDiffusionConfig.hydrologyTileSize(),
+                        TerrainDiffusionConfig.hydrologyAnalysisHalo()),
+                defaultDiskCacheNamespaceRoot(TerrainDiffusionConfig.hydrologyDiskCacheNamespace())
+        );
+    }
+
+    HydrologyProvider(TileGenerator generator, int tileSize, int halo, int maxEntries,
+                      long maxBytes, boolean diskCacheEnabled, Path diskCacheRoot) {
+        this(generator, tileSize, halo, maxEntries, maxBytes, diskCacheEnabled,
+                Long.MAX_VALUE, diskCacheRoot, diskCacheRoot);
+    }
+
+    HydrologyProvider(TileGenerator generator, int tileSize, int halo, int maxEntries,
+                      long maxBytes, boolean diskCacheEnabled, long diskCacheMaxBytes, Path diskCacheRoot) {
+        this(generator, tileSize, halo, maxEntries, maxBytes, diskCacheEnabled,
+                diskCacheMaxBytes, diskCacheRoot, diskCacheRoot);
+    }
+
+    private HydrologyProvider(TileGenerator generator, int tileSize, int halo, int maxEntries,
+                              long maxBytes, boolean diskCacheEnabled, long diskCacheMaxBytes,
+                              Path diskCacheRoot, Path diskCleanupRoot) {
+        if (tileSize <= 0 || halo < 0 || maxEntries <= 0 || maxBytes <= 0L || diskCacheMaxBytes <= 0L) {
+            throw new IllegalArgumentException("Invalid hydrology provider configuration");
+        }
         this.generator = generator;
-        this.tileSize = TerrainDiffusionConfig.hydrologyTileSize();
-        this.halo = TerrainDiffusionConfig.hydrologyAnalysisHalo();
-        this.maxEntries = TerrainDiffusionConfig.hydrologyCacheMaxEntries();
-        this.maxBytes = TerrainDiffusionConfig.hydrologyCacheMaxBytes();
-        this.diskCacheEnabled = TerrainDiffusionConfig.hydrologyDiskCacheEnabled();
-        String cacheNamespace = sanitizeNamespace(TerrainDiffusionConfig.hydrologyDiskCacheNamespace());
-        this.diskCacheRoot = PlatformPaths.gameDir()
+        this.tileSize = tileSize;
+        this.halo = halo;
+        this.maxEntries = maxEntries;
+        this.maxBytes = maxBytes;
+        this.diskCacheEnabled = diskCacheEnabled;
+        this.diskCacheMaxBytes = diskCacheMaxBytes;
+        this.diskCacheRoot = diskCacheRoot.toAbsolutePath().normalize();
+        this.diskCleanupRoot = diskCleanupRoot.toAbsolutePath().normalize();
+        if (diskCacheEnabled) {
+            LOG.info("Hydrology disk cache enabled at {} (limit {} MiB)",
+                    this.diskCacheRoot, diskCacheMaxBytes / (1024L * 1024L));
+            scheduleDiskCleanup();
+        } else {
+            LOG.warn("Hydrology disk cache is disabled; canonical tiles will be regenerated after restart");
+        }
+    }
+
+    private static Path defaultDiskCacheRoot(String namespace, int tileSize, int halo) {
+        String fingerprint = ModelAssetManager.modelFingerprint()
+                + "-a" + ALGORITHM_VERSION + "-t" + tileSize + "-h" + halo;
+        return defaultDiskCacheNamespaceRoot(namespace).resolve(fingerprint);
+    }
+
+    /** Stable cache discriminator exposed to diagnostics and the terrain explorer. */
+    public static String cacheFingerprint() {
+        return ModelAssetManager.modelFingerprint()
+                + "-a" + ALGORITHM_VERSION
+                + "-t" + TerrainDiffusionConfig.hydrologyTileSize()
+                + "-h" + TerrainDiffusionConfig.hydrologyAnalysisHalo();
+    }
+
+    /** Rebuilds the CPU hydrology worker pool after a hardware profile change. */
+    public static synchronized void reconfigureWorkerPool() {
+        ExecutorService previousExecutor = tileExecutor;
+        tileExecutor = createTileExecutor();
+        previousExecutor.shutdown();
+    }
+
+    private static Path defaultDiskCacheNamespaceRoot(String namespace) {
+        return PlatformPaths.gameDir()
                 .resolve("terrain-diffusion-cache")
                 .resolve("hydrology")
-                .resolve(cacheNamespace)
-                .resolve("v" + ALGORITHM_VERSION)
-                .resolve("native-tile-" + tileSize + "-halo-" + halo);
+                .resolve(sanitizeNamespace(namespace));
     }
 
     /**
@@ -148,6 +238,7 @@ public final class HydrologyProvider {
      * upscaled model DEM without nearest-neighbour squares.</p>
      */
     public ProjectedRegion getProjectedRegion(long seed, int i1, int j1, int i2, int j2, int scale) {
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.PROJECTION)) {
         RegionShape shape = validateRegion(i1, j1, i2, j2);
         if (scale <= 0) throw new IllegalArgumentException("Hydrology scale must be positive");
 
@@ -196,12 +287,28 @@ public final class HydrologyProvider {
             }
         }
         return new ProjectedRegion(adjusted, river, lake, surface, shape.height, shape.width);
+        }
     }
 
     /** Clears only the memory cache. Persisted canonical tiles intentionally survive restarts and seed changes. */
     public synchronized void clear() {
         cache.clear();
         retainedBytes = 0L;
+    }
+
+    /** Waits for queued disk writes. Intended for headless verification and controlled shutdown. */
+    public static boolean awaitPendingDiskWrites(long timeoutMillis) {
+        long deadline = System.nanoTime() + Math.max(0L, timeoutMillis) * 1_000_000L;
+        while (!PENDING_DISK_WRITES.isEmpty()) {
+            if (System.nanoTime() >= deadline) return false;
+            try {
+                Thread.sleep(10L);
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
     }
 
     public int tileSize() {
@@ -228,46 +335,103 @@ public final class HydrologyProvider {
         int lastTileI = tileIndex(i2 - 1);
         int firstTileJ = tileIndex(j1);
         int lastTileJ = tileIndex(j2 - 1);
+        List<TileRequest> requests = new ArrayList<>((lastTileI - firstTileI + 1) * (lastTileJ - firstTileJ + 1));
 
         for (int tileI = firstTileI; tileI <= lastTileI; tileI++) {
             for (int tileJ = firstTileJ; tileJ <= lastTileJ; tileJ++) {
-                HydrologyTile tile = getTile(seed, tileI, tileJ);
-                copyIntersection(tile, i1, j1, i2, j2, requestWidth,
-                        elevation, waterField, waterSurface, biomeIndexes);
+                requests.add(new TileRequest(getTileAsync(seed, tileI, tileJ)));
             }
+        }
+        for (TileRequest request : requests) {
+            HydrologyTile tile = joinTile(request.future());
+            copyIntersection(tile, i1, j1, i2, j2, requestWidth,
+                    elevation, waterField, waterSurface, biomeIndexes);
         }
     }
 
-    private HydrologyTile getTile(long seed, int tileI, int tileJ) {
+    private CompletableFuture<HydrologyTile> getTileAsync(long seed, int tileI, int tileJ) {
         TileKey key = new TileKey(seed, tileI, tileJ, ALGORITHM_VERSION);
         synchronized (this) {
             HydrologyTile cached = cache.get(key);
-            if (cached != null) return cached;
+            if (cached != null) {
+                PerformanceTelemetry.recordCache("hydrology.memory", true);
+                return CompletableFuture.completedFuture(cached);
+            }
         }
+        PerformanceTelemetry.recordCache("hydrology.memory", false);
 
-        HydrologyTile loaded = loadTileFromDisk(key);
+        HydrologyTile loaded;
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.DISK_CACHE)) {
+            loaded = loadTileFromDisk(key);
+        }
+        if (diskCacheEnabled) PerformanceTelemetry.recordCache("hydrology.disk", loaded != null);
         if (loaded != null) {
             synchronized (this) {
                 HydrologyTile raced = cache.get(key);
-                if (raced != null) return raced;
+                if (raced != null) return CompletableFuture.completedFuture(raced);
                 retain(key, loaded);
             }
             LOG.info("Loaded canonical native hydrology tile ({}, {}) from disk cache", tileJ, tileI);
-            return loaded;
+            return CompletableFuture.completedFuture(loaded);
         }
 
-        int coreI0 = tileOrigin(tileI);
-        int coreJ0 = tileOrigin(tileJ);
-        HydrologyTile generated = generator.generate(coreI0, coreJ0, tileSize, halo);
-        validateTile(generated, coreI0, coreJ0);
+        CompletableFuture<HydrologyTile> existing = pendingTiles.get(key);
+        if (existing != null) return existing;
+        CompletableFuture<HydrologyTile> created = new CompletableFuture<>();
+        existing = pendingTiles.putIfAbsent(key, created);
+        if (existing != null) return existing;
+        tileExecutor.execute(() -> {
+            try {
+                created.complete(generateTile(key));
+            } catch (Throwable failure) {
+                created.completeExceptionally(failure);
+            } finally {
+                pendingTiles.remove(key, created);
+            }
+        });
+        return created;
+    }
 
-        synchronized (this) {
-            HydrologyTile raced = cache.get(key);
-            if (raced != null) return raced;
-            retain(key, generated);
+    private HydrologyTile generateTile(TileKey key) {
+        boolean acquired = false;
+        try {
+            inFlightBudget.acquire();
+            acquired = true;
+            synchronized (this) {
+                HydrologyTile cached = cache.get(key);
+                if (cached != null) return cached;
+            }
+
+            int coreI0 = tileOrigin(key.tileI());
+            int coreJ0 = tileOrigin(key.tileJ());
+            HydrologyTile generated = generator.generate(coreI0, coreJ0, tileSize, halo);
+            validateTile(generated, coreI0, coreJ0);
+            synchronized (this) {
+                HydrologyTile raced = cache.get(key);
+                if (raced != null) return raced;
+                retain(key, generated);
+            }
+            persistTileAsync(key, generated);
+            return generated;
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new CompletionException("Interrupted while waiting for hydrology capacity", exception);
+        } finally {
+            if (acquired) inFlightBudget.release();
         }
-        persistTileAsync(key, generated);
-        return generated;
+    }
+
+    private static HydrologyTile joinTile(CompletableFuture<HydrologyTile> future) {
+        try {
+            return future.join();
+        } catch (CompletionException exception) {
+            Throwable cause = exception.getCause();
+            if (cause instanceof RuntimeException runtime) throw runtime;
+            throw new RuntimeException("Hydrology tile generation failed", cause);
+        }
+    }
+
+    private record TileRequest(CompletableFuture<HydrologyTile> future) {
     }
 
     private void retain(TileKey key, HydrologyTile tile) {
@@ -489,6 +653,7 @@ public final class HydrologyProvider {
             HydrologyTile tile = new HydrologyTile(originI, originJ, elevation, waterField,
                     waterSurface, biomes, tileSize, tileSize);
             validateTile(tile, tileOrigin(key.tileI), tileOrigin(key.tileJ));
+            touchDiskEntryAsync(path);
             return tile;
         } catch (IOException | RuntimeException exception) {
             LOG.warn("Ignoring invalid hydrology disk cache file {}: {}", path, exception.getMessage());
@@ -508,7 +673,7 @@ public final class HydrologyProvider {
 
         DISK_WRITER.execute(() -> {
             Path temporary = target.resolveSibling(target.getFileName() + ".tmp");
-            try {
+            try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.DISK_CACHE)) {
                 Files.createDirectories(target.getParent());
                 try (OutputStream raw = Files.newOutputStream(temporary);
                      DataOutputStream out = new DataOutputStream(new BufferedOutputStream(raw, IO_BUFFER_SIZE))) {
@@ -529,7 +694,12 @@ public final class HydrologyProvider {
                     writeShortArray(out, tile.waterSurface);
                 }
                 moveAtomically(temporary, target);
-                LOG.debug("Persisted canonical native hydrology tile ({}, {}) to {}", key.tileJ, key.tileI, target);
+                if (DISK_WRITE_CONFIRMED.compareAndSet(false, true)) {
+                    LOG.info("Hydrology disk cache write confirmed at {}", target.getParent());
+                } else {
+                    LOG.debug("Persisted canonical native hydrology tile ({}, {}) to {}", key.tileJ, key.tileI, target);
+                }
+                scheduleDiskCleanup();
             } catch (IOException exception) {
                 LOG.warn("Failed to persist hydrology tile {}: {}", target, exception.getMessage());
                 try {
@@ -542,6 +712,66 @@ public final class HydrologyProvider {
             }
         });
     }
+
+
+    private void touchDiskEntryAsync(Path path) {
+        DISK_WRITER.execute(() -> {
+            try {
+                Files.setLastModifiedTime(path, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis()));
+            } catch (IOException ignored) {
+                // Cache recency is best effort only.
+            }
+        });
+    }
+
+    private void scheduleDiskCleanup() {
+        if (!diskCacheEnabled || diskCacheMaxBytes == Long.MAX_VALUE) return;
+        if (!diskCleanupScheduled.compareAndSet(false, true)) return;
+        DISK_WRITER.execute(() -> {
+            try {
+                purgeDiskCache();
+            } finally {
+                diskCleanupScheduled.set(false);
+            }
+        });
+    }
+
+    private void purgeDiskCache() {
+        if (!Files.isDirectory(diskCleanupRoot)) return;
+        List<DiskEntry> entries = new ArrayList<>();
+        long totalBytes = 0L;
+        try (java.util.stream.Stream<Path> paths = Files.walk(diskCleanupRoot)) {
+            Iterator<Path> iterator = paths.filter(path -> Files.isRegularFile(path)
+                    && path.getFileName().toString().endsWith(".tdh")).iterator();
+            while (iterator.hasNext()) {
+                Path path = iterator.next();
+                try {
+                    long size = Files.size(path);
+                    long modified = Files.getLastModifiedTime(path).toMillis();
+                    entries.add(new DiskEntry(path, size, modified));
+                    totalBytes += size;
+                } catch (IOException ignored) {
+                    // Skip entries that disappear during the scan.
+                }
+            }
+        } catch (IOException exception) {
+            LOG.debug("Could not scan hydrology disk cache {}: {}", diskCleanupRoot, exception.getMessage());
+            return;
+        }
+        if (totalBytes <= diskCacheMaxBytes) return;
+        entries.sort(Comparator.comparingLong(DiskEntry::lastModifiedMillis));
+        for (DiskEntry entry : entries) {
+            if (totalBytes <= diskCacheMaxBytes) break;
+            if (PENDING_DISK_WRITES.contains(entry.path)) continue;
+            try {
+                if (Files.deleteIfExists(entry.path)) totalBytes -= entry.sizeBytes;
+            } catch (IOException exception) {
+                LOG.debug("Could not evict hydrology cache file {}: {}", entry.path, exception.getMessage());
+            }
+        }
+    }
+
+    private record DiskEntry(Path path, long sizeBytes, long lastModifiedMillis) {}
 
     private Path diskPath(TileKey key) {
         String seedDirectory = "seed-" + Long.toUnsignedString(key.seed, 16);

@@ -1,6 +1,7 @@
 package com.github.xandergos.terraindiffusionmc;
 
 import com.github.xandergos.terraindiffusionmc.explorer.ExplorerServer;
+import com.github.xandergos.terraindiffusionmc.hydrology.HydrologyProvider;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider;
 import com.github.xandergos.terraindiffusionmc.platform.PlatformPaths;
 import com.github.xandergos.terraindiffusionmc.pipeline.ModelAssetManager;
@@ -56,7 +57,7 @@ public final class TerrainDiffusionLifecycle {
         }
         initialized = true;
 
-        ModelAssetManager.ensureAssetsReady();
+        ModelAssetManager.prepareAssetsAsync();
         PipelineModels.load();
     }
 
@@ -102,6 +103,9 @@ public final class TerrainDiffusionLifecycle {
      */
     public static void onServerStopping() {
         ExplorerServer.stop();
+        if (!HydrologyProvider.awaitPendingDiskWrites(30_000L)) {
+            LOG.warn("Timed out while flushing pending hydrology disk cache writes");
+        }
     }
 
     /**

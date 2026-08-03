@@ -62,6 +62,52 @@ public final class GaussianNoisePatch {
         return out;
     }
 
+
+    /**
+     * Returns channel-major standard-normal noise without allocating nested arrays.
+     * Layout is {@code channel * h * w + row * w + column}.
+     */
+    public static float[] generateFlat(long baseSeed, int y0, int x0, int h, int w,
+                                       int channels, int tileH, int tileW) {
+        float[] out = new float[Math.multiplyExact(channels, Math.multiplyExact(h, w))];
+
+        int ty0 = Math.floorDiv(y0, tileH);
+        int ty1 = Math.floorDiv(y0 + h - 1, tileH);
+        int tx0 = Math.floorDiv(x0, tileW);
+        int tx1 = Math.floorDiv(x0 + w - 1, tileW);
+        int outputPlane = h * w;
+        int tilePlane = tileH * tileW;
+
+        for (int ty = ty0; ty <= ty1; ty++) {
+            int tileY0 = ty * tileH;
+            for (int tx = tx0; tx <= tx1; tx++) {
+                int tileX0 = tx * tileW;
+                int oy0 = Math.max(y0, tileY0);
+                int oy1 = Math.min(y0 + h, tileY0 + tileH);
+                int ox0 = Math.max(x0, tileX0);
+                int ox1 = Math.min(x0 + w, tileX0 + tileW);
+                int copyWidth = ox1 - ox0;
+
+                long tileSeed = PortableRng.tileSeed(baseSeed, ty, tx);
+                float[] tileFlat = new float[channels * tilePlane];
+                PortableRng.fillStandardNormal(tileSeed, tileFlat, 0, tileFlat.length);
+
+                for (int channel = 0; channel < channels; channel++) {
+                    for (int py = oy0; py < oy1; py++) {
+                        int source = channel * tilePlane + (py - tileY0) * tileW + (ox0 - tileX0);
+                        int target = channel * outputPlane + (py - y0) * w + (ox0 - x0);
+                        System.arraycopy(tileFlat, source, out, target, copyWidth);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    public static float[] generateFlat(long baseSeed, int y0, int x0, int h, int w, int channels) {
+        return generateFlat(baseSeed, y0, x0, h, w, channels, DEFAULT_TILE_H, DEFAULT_TILE_W);
+    }
+
     public static float[][][] generate(long baseSeed, int y0, int x0, int h, int w, int channels) {
         return generate(baseSeed, y0, x0, h, w, channels, DEFAULT_TILE_H, DEFAULT_TILE_W);
     }

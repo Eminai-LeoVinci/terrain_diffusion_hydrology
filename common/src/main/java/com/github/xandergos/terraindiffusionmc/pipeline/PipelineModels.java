@@ -1,5 +1,6 @@
 package com.github.xandergos.terraindiffusionmc.pipeline;
 
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceTelemetry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -23,6 +24,7 @@ public final class PipelineModels implements AutoCloseable {
     private static volatile CountDownLatch loadDone;
     private static volatile boolean loadStarted;
     private static volatile Throwable loadFailure;
+    private static volatile boolean reloadAfterCurrentLoad;
 
     private final OnnxModel coarseModel;
     private final OnnxModel baseModel;
@@ -36,18 +38,32 @@ public final class PipelineModels implements AutoCloseable {
         loadFailure = null;
         loadDone = new CountDownLatch(1);
         Thread t = new Thread(() -> {
-            try {
-                LOG.info("Loading terrain-diffusion ML models (background)...");
-                long start = System.currentTimeMillis();
-                INSTANCE = new PipelineModels();
-                long elapsed = System.currentTimeMillis() - start;
-                LOG.info("Terrain-diffusion ML models loaded in {} ms", elapsed);
-            } catch (Throwable e) {
-                loadFailure = e;
-                loadStarted = false;
-                LOG.error("Failed to load terrain-diffusion models", e);
-            } finally {
-                loadDone.countDown();
+            try (PerformanceTelemetry.TraceScope trace = PerformanceTelemetry.beginTrace(
+                    "model_startup", 0L, 0, 0, 0, 0, 1)) {
+                try {
+                    LOG.info("Loading terrain-diffusion ML models (background)...");
+                    long start = System.currentTimeMillis();
+                    INSTANCE = new PipelineModels();
+                    long elapsed = System.currentTimeMillis() - start;
+                    trace.tag("status", "ready");
+                    trace.tag("provider", OnnxModel.getResolvedInferenceProvider());
+                    LOG.info("Terrain-diffusion ML models loaded in {} ms", elapsed);
+                } catch (Throwable e) {
+                    trace.tag("status", "failed");
+                    trace.tag("failure", e.getClass().getSimpleName());
+                    loadFailure = e;
+                    loadStarted = false;
+                    LOG.error("Failed to load terrain-diffusion models", e);
+                } finally {
+                    CountDownLatch completedLoad = loadDone;
+                    if (completedLoad != null) completedLoad.countDown();
+                    boolean reload;
+                    synchronized (PipelineModels.class) {
+                        reload = reloadAfterCurrentLoad;
+                        reloadAfterCurrentLoad = false;
+                    }
+                    if (reload) reconfigure();
+                }
             }
         }, "terrain-diffusion-models");
         t.setDaemon(true);
@@ -82,6 +98,21 @@ public final class PipelineModels implements AutoCloseable {
 
     public static PipelineModels getInstance() {
         return INSTANCE;
+    }
+
+    /** Reloads model sessions after hardware settings change in the world-creation screen. */
+    public static void reconfigure() {
+        LocalTerrainProvider.resetForConfigurationChange();
+        synchronized (PipelineModels.class) {
+            PipelineModels current = INSTANCE;
+            if (current == null && loadStarted) {
+                reloadAfterCurrentLoad = true;
+                return;
+            }
+            if (current != null) current.close();
+            loadFailure = null;
+            load();
+        }
     }
 
     private PipelineModels() {

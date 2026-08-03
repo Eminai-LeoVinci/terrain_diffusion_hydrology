@@ -2,7 +2,7 @@ package com.github.xandergos.terraindiffusionmc.pipeline;
 
 import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
 import com.github.xandergos.terraindiffusionmc.infinitetensor.FloatTensor;
-import com.github.xandergos.terraindiffusionmc.world.HeightConverter;
+import com.github.xandergos.terraindiffusionmc.hydrology.FluvialWaterIntegrator;
 import com.github.xandergos.terraindiffusionmc.world.WorldScaleManager;
 import net.minecraft.core.BlockPos;
 import org.slf4j.Logger;
@@ -24,6 +24,8 @@ public final class SpawnSelector {
      * Matches the conversion used in WorldPipeline#computeClimate.
      */
     private static final int COARSE_TO_NATIVE = 32 * WorldPipelineModelConfig.latentCompression();
+    private static final int TILE_SIZE = TerrainDiffusionConfig.tileSize();
+    private static final int TILE_SHIFT = TerrainDiffusionConfig.tileShift();
 
     private SpawnSelector() {}
 
@@ -76,9 +78,13 @@ public final class SpawnSelector {
      */
     private static int heightmapY(int blockX, int blockZ) {
         try {
-            LocalTerrainProvider.HeightmapData data =
-                    LocalTerrainProvider.getInstance().fetchHeightmap(blockZ, blockX, blockZ + 1, blockX + 1);
-            return Math.max(HeightConverter.convertToMinecraftHeight(data.heightmap[0][0]), 64);
+            int blockStartX = (blockX >> TILE_SHIFT) << TILE_SHIFT;
+            int blockStartZ = (blockZ >> TILE_SHIFT) << TILE_SHIFT;
+            LocalTerrainProvider.HeightmapData data = LocalTerrainProvider.getInstance().fetchHeightmap(
+                    blockStartZ, blockStartX, blockStartZ + TILE_SIZE, blockStartX + TILE_SIZE);
+            int localX = blockX - blockStartX;
+            int localZ = blockZ - blockStartZ;
+            return Math.max(FluvialWaterIntegrator.terrainSurfaceY(data, localZ, localX), 64);
         } catch (Exception e) {
             LOG.error("SpawnSelector: failed to fetch heightmap at ({}, {})", blockX, blockZ, e);
             return 64;

@@ -1,12 +1,14 @@
 package com.github.xandergos.terraindiffusionmc.infinitetensor;
 
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceStage;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceTelemetry;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.stream.Collectors;
 
 /**
  * A lazy, sliding-window "infinite" tensor backed by a {@link MemoryTileStore}.
@@ -107,7 +109,8 @@ public final class InfiniteTensor {
                     "Tensor '" + id + "' lost required cache windows while preparing a slice");
         }
 
-        try (MemoryTileStore.WindowLease activeLease = lease) {
+        try (MemoryTileStore.WindowLease activeLease = lease;
+             PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.TENSOR_ASSEMBLY)) {
             int n = shape.length;
             int[] outShape = new int[n];
             for (int d = 0; d < n; d++) {
@@ -169,27 +172,28 @@ public final class InfiniteTensor {
     }
 
     private void ensureComputedRangesLocked(List<int[][]> pixelRanges) {
-        Set<List<Integer>> pendingSet = new LinkedHashSet<>();
+        Set<WindowKey> pendingSet = new LinkedHashSet<>();
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.MEMORY_CACHE)) {
         for (int[][] range : pixelRanges) {
             int[] lowest = outputWindow.getLowestIntersection(range);
             int[] highest = outputWindow.getHighestIntersection(range);
             iterateWindows(lowest, highest, windowIndex -> {
                 if (!store.isWindowCached(id, windowIndex)) {
-                    List<Integer> key = new ArrayList<>(windowIndex.length);
-                    for (int value : windowIndex) {
-                        key.add(value);
-                    }
-                    pendingSet.add(key);
+                    pendingSet.add(new WindowKey(windowIndex));
                 }
             });
         }
+        }
 
-        List<int[]> pending = pendingSet.stream()
-                .map(key -> key.stream().mapToInt(Integer::intValue).toArray())
-                .collect(Collectors.toList());
+        List<int[]> pending = new ArrayList<>(pendingSet.size());
+        for (WindowKey key : pendingSet) {
+            pending.add(key.toArray());
+        }
         if (pending.isEmpty()) {
+            PerformanceTelemetry.recordCache("tensor." + id, true);
             return;
         }
+        PerformanceTelemetry.recordCache("tensor." + id, false);
 
         // Dependencies receive the exact list of ranges, not a bounding-box union.
         for (int dependencyIndex = 0; dependencyIndex < deps.length; dependencyIndex++) {

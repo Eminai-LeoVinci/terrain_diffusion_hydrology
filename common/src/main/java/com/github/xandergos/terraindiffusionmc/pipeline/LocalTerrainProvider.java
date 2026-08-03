@@ -4,6 +4,8 @@ import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
 import com.github.xandergos.terraindiffusionmc.hydrology.FluvialRiverNetwork;
 import com.github.xandergos.terraindiffusionmc.hydrology.HydrologyProvider;
 import com.github.xandergos.terraindiffusionmc.infinitetensor.FloatTensor;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceStage;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceTelemetry;
 import com.github.xandergos.terraindiffusionmc.world.WorldScaleManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,6 +20,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Provides terrain heightmap and biome data from the local WorldPipeline.
@@ -29,7 +32,6 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class LocalTerrainProvider {
     private static final Logger LOG = LoggerFactory.getLogger(LocalTerrainProvider.class);
 
-    private static final float NATIVE_RESOLUTION = WorldPipelineModelConfig.nativeResolution();
     /** Extra block-space border retained while smoothing projected banks and outlet transitions. */
     private static final int DETAILED_HYDROLOGY_BORDER = 4;
 
@@ -50,32 +52,80 @@ public final class LocalTerrainProvider {
     public static final class HeightmapData {
         /** Sentinel used in riverWaterSurface when no fluvial water is present. */
         public static final short NO_FLUVIAL_WATER = Short.MIN_VALUE;
+        public static final int NO_FLUVIAL_WATER_Y = Integer.MIN_VALUE;
 
-        public final short[][] heightmap;
-        public final short[][] biomeIndexes;
-        public final short[][] riverWater;
-        /** Water surface in model elevation metres; convert with HeightConverter before block placement. */
-        public final short[][] riverWaterSurface;
+        /** Flat row-major arrays. Index = localZ * width + localX. */
+        public final short[] heightmap;
+        public final short[] biomeIndexes;
+        public final byte[] riverWater;
+        /** Water surface in model elevation metres. */
+        public final short[] riverWaterSurface;
+        /** Pre-converted Minecraft Y values for hot world-generation lookups. */
+        public final int[] terrainY;
+        public final int[] waterY;
         public final int width;
         public final int height;
 
-        public HeightmapData(short[][] heightmap, short[][] biomeIndexes, int width, int height) {
-            this(heightmap, biomeIndexes, null, null, width, height);
-        }
-
-        public HeightmapData(short[][] heightmap, short[][] biomeIndexes, short[][] riverWater,
-                             int width, int height) {
-            this(heightmap, biomeIndexes, riverWater, null, width, height);
-        }
-
-        public HeightmapData(short[][] heightmap, short[][] biomeIndexes, short[][] riverWater,
-                             short[][] riverWaterSurface, int width, int height) {
+        public HeightmapData(short[] heightmap, short[] biomeIndexes, byte[] riverWater,
+                             short[] riverWaterSurface, int width, int height) {
+            int cells = Math.multiplyExact(width, height);
+            if (heightmap == null || heightmap.length != cells) {
+                throw new IllegalArgumentException("Heightmap array does not match region shape");
+            }
+            if (biomeIndexes != null && biomeIndexes.length != cells) {
+                throw new IllegalArgumentException("Biome array does not match region shape");
+            }
+            if (riverWater != null && riverWater.length != cells) {
+                throw new IllegalArgumentException("Water field does not match region shape");
+            }
+            if (riverWaterSurface != null && riverWaterSurface.length != cells) {
+                throw new IllegalArgumentException("Water surface does not match region shape");
+            }
             this.heightmap = heightmap;
             this.biomeIndexes = biomeIndexes;
             this.riverWater = riverWater;
             this.riverWaterSurface = riverWaterSurface;
             this.width = width;
             this.height = height;
+            this.terrainY = new int[cells];
+            this.waterY = new int[cells];
+            for (int index = 0; index < cells; index++) {
+                terrainY[index] = com.github.xandergos.terraindiffusionmc.world.HeightConverter
+                        .convertToMinecraftHeight(heightmap[index]);
+                short waterMetres = riverWaterSurface == null ? NO_FLUVIAL_WATER : riverWaterSurface[index];
+                waterY[index] = waterMetres == NO_FLUVIAL_WATER
+                        ? NO_FLUVIAL_WATER_Y
+                        : com.github.xandergos.terraindiffusionmc.world.HeightConverter
+                                .convertToMinecraftHeight(waterMetres);
+            }
+        }
+
+        public int index(int localZ, int localX) {
+            return localZ * width + localX;
+        }
+
+        public short heightMetresAt(int localZ, int localX) {
+            return heightmap[index(localZ, localX)];
+        }
+
+        public short biomeIndexAt(int localZ, int localX) {
+            return biomeIndexes == null ? 0 : biomeIndexes[index(localZ, localX)];
+        }
+
+        public int waterFieldAt(int localZ, int localX) {
+            return riverWater == null ? 0 : riverWater[index(localZ, localX)] & 0xFF;
+        }
+
+        public short waterSurfaceMetresAt(int localZ, int localX) {
+            return riverWaterSurface == null ? NO_FLUVIAL_WATER : riverWaterSurface[index(localZ, localX)];
+        }
+
+        public int terrainYAt(int localZ, int localX) {
+            return terrainY[index(localZ, localX)];
+        }
+
+        public int waterYAt(int localZ, int localX) {
+            return waterY[index(localZ, localX)];
         }
     }
 
@@ -130,28 +180,40 @@ public final class LocalTerrainProvider {
     private static record CacheKey(long seed, int scale, int i1, int j1, int i2, int j2) {}
     private static record CacheEntry(HeightmapData data, AtomicLong lastAccessed, long bytes) {}
 
-    private static final int MAX_CACHE_ENTRIES = TerrainDiffusionConfig.terrainRegionCacheMaxEntries();
-    private static final long MAX_CACHE_BYTES = TerrainDiffusionConfig.terrainRegionCacheMaxBytes();
     private static final Map<CacheKey, CacheEntry> CACHE = new ConcurrentHashMap<>();
     private static final AtomicLong CACHE_CLOCK = new AtomicLong();
     private static final AtomicLong CACHE_BYTES = new AtomicLong();
+    private static final AtomicLong CACHE_EPOCH = new AtomicLong();
     private static final Map<CacheKey, Future<HeightmapData>> PENDING = new ConcurrentHashMap<>();
-    /** Single thread for pipeline.get() so MemoryTileStore is not accessed concurrently. */
+    /** Single thread for ONNX and InfiniteTensor access. CPU hydrology runs elsewhere. */
+    private static final AtomicReference<Thread> INFERENCE_THREAD = new AtomicReference<>();
     private static final ExecutorService INFERENCE_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "terrain-diffusion-inference");
-        t.setDaemon(true);
-        return t;
+        Thread thread = new Thread(r, "terrain-diffusion-inference");
+        thread.setDaemon(true);
+        INFERENCE_THREAD.set(thread);
+        return thread;
     });
+    private static volatile ExecutorService terrainExecutor = createTerrainExecutor();
+
+    private static ExecutorService createTerrainExecutor() {
+        return Executors.newFixedThreadPool(TerrainDiffusionConfig.hydrologyWorkerThreads(), runnable -> {
+            Thread thread = new Thread(runnable, "terrain-diffusion-terrain-worker");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
 
     private static volatile LocalTerrainProvider INSTANCE;
     private static long instanceSeed;
 
     private final WorldPipeline pipeline;
     private final HydrologyProvider hydrologyProvider;
+    private final float nativeResolution;
 
     private static final Object INIT_LOCK = new Object();
 
     private LocalTerrainProvider(long seed, PipelineModels models) {
+        this.nativeResolution = WorldPipelineModelConfig.nativeResolution();
         this.pipeline = new WorldPipeline(seed, models);
         this.hydrologyProvider = new HydrologyProvider(this::computeHydrologyTile);
     }
@@ -196,6 +258,18 @@ public final class LocalTerrainProvider {
         }
     }
 
+    /** Drops world-bound providers before model sessions are rebuilt for new hardware settings. */
+    static synchronized void resetForConfigurationChange() {
+        clearRegionCaches();
+        LocalTerrainProvider provider = INSTANCE;
+        INSTANCE = null;
+        if (provider != null) provider.hydrologyProvider.clear();
+        ExecutorService previousExecutor = terrainExecutor;
+        terrainExecutor = createTerrainExecutor();
+        previousExecutor.shutdown();
+        HydrologyProvider.reconfigureWorkerPool();
+    }
+
     // =========================================================================
     // Explorer API — all pipeline calls routed through INFERENCE_EXECUTOR
     // =========================================================================
@@ -203,6 +277,11 @@ public final class LocalTerrainProvider {
     /** Returns the current world seed used by the pipeline. */
     public static long getSeed() {
         return instanceSeed;
+    }
+
+    /** Changes whenever region data can no longer be reused by thread-local hot caches. */
+    public static long cacheEpoch() {
+        return CACHE_EPOCH.get();
     }
 
     /**
@@ -228,12 +307,12 @@ public final class LocalTerrainProvider {
      * Build pipeline elevation/climate plus fluvial routing for the explorer at native model resolution.
      */
     public static RiverTerrainData getRiverTerrainData(int i1, int j1, int i2, int j2, boolean withBiomes) throws Exception {
-        return submitToInferenceThread(() -> getInstance().buildRiverTerrainData(i1, j1, i2, j2, 1, withBiomes));
+        return submitToTerrainThread(() -> getInstance().buildRiverTerrainData(i1, j1, i2, j2, 1, withBiomes));
     }
 
     /** Explorer detail fast path: compact typed water is retained without expanding river/lake fields to floats. */
     public static ExplorerDetailData getExplorerDetailData(int i1, int j1, int i2, int j2) throws Exception {
-        return submitToInferenceThread(() -> getInstance().buildExplorerDetailData(i1, j1, i2, j2));
+        return submitToTerrainThread(() -> getInstance().buildExplorerDetailData(i1, j1, i2, j2));
     }
 
     /**
@@ -259,7 +338,26 @@ public final class LocalTerrainProvider {
     }
 
     private static <T> T submitToInferenceThread(Callable<T> task) throws Exception {
+        if (Thread.currentThread() == INFERENCE_THREAD.get()) {
+            return task.call();
+        }
         return INFERENCE_EXECUTOR.submit(task).get();
+    }
+
+    private static <T> T submitToTerrainThread(Callable<T> task) throws Exception {
+        return terrainExecutor.submit(task).get();
+    }
+
+    private static <T> T runOnInferenceThread(Callable<T> task) {
+        try {
+            return submitToInferenceThread(task);
+        } catch (Exception exception) {
+            throw new RuntimeException("Terrain inference failed", exception);
+        }
+    }
+
+    private float[][] runPipeline(int i1, int j1, int i2, int j2, boolean withClimate) {
+        return runOnInferenceThread(() -> pipeline.get(i1, j1, i2, j2, withClimate));
     }
 
     /**
@@ -269,37 +367,54 @@ public final class LocalTerrainProvider {
      * If the caller is the server or a chunk worker, the game will stall until this returns.
      */
     public HeightmapData fetchHeightmap(int i1, int j1, int i2, int j2) {
-        int scale = WorldScaleManager.getCurrentScale();
+        return fetchHeightmapAtScale(i1, j1, i2, j2, WorldScaleManager.getCurrentScale());
+    }
+
+    /** Explicit-scale entry point used by reproducible performance runs. */
+    public HeightmapData fetchHeightmapAtScale(int i1, int j1, int i2, int j2, int scale) {
+        if (scale <= 0) throw new IllegalArgumentException("Scale must be positive");
         CacheKey key = new CacheKey(instanceSeed, scale, i1, j1, i2, j2);
         CacheEntry cached = CACHE.get(key);
         if (cached != null) {
+            PerformanceTelemetry.recordCache("terrain.region", true);
             cached.lastAccessed.set(CACHE_CLOCK.incrementAndGet());
             return cached.data;
         }
-
+        PerformanceTelemetry.recordCache("terrain.region", false);
         return this.genHeightmap(key, i1, j1, i2, j2);
     }
 
     private HeightmapData genHeightmap(CacheKey key, int i1, int j1, int i2, int j2) {
         int scale = key.scale();
+        long generationEpoch = CACHE_EPOCH.get();
+        AtomicReference<FutureTask<HeightmapData>> taskReference = new AtomicReference<>();
         FutureTask<HeightmapData> task = new FutureTask<>(() -> {
-            long computedWindowCountBefore = pipeline.getTotalComputedWindowCount();
-            HeightmapData data = scale <= 1
-                    ? handle1x(i1, j1, i2, j2)
-                    : handleUpsampled(i1, j1, i2, j2, scale);
-            long computedWindowCountAfter = pipeline.getTotalComputedWindowCount();
+            try (PerformanceTelemetry.TraceScope trace = PerformanceTelemetry.beginTrace(
+                    "terrain_region", key.seed(), i1, j1, i2 - i1, j2 - j1, scale)) {
+                trace.tag("cache_mode", "generated");
+                trace.tag("provider", OnnxModel.getResolvedInferenceProvider());
+                long computedWindowCountBefore = pipeline.getTotalComputedWindowCount();
+                HeightmapData data = scale <= 1
+                        ? handle1x(i1, j1, i2, j2)
+                        : handleUpsampled(i1, j1, i2, j2, scale);
+                long computedWindowCountAfter = pipeline.getTotalComputedWindowCount();
 
-            long newlyComputedWindowCount = computedWindowCountAfter - computedWindowCountBefore;
-            int regionWidth = j2 - j1;
-            int regionHeight = i2 - i1;
-            LOG.info(
-                    "Terrain Diffusion ({}) finished generating region {}x{} ({} newly computed windows)",
-                    OnnxModel.getResolvedInferenceProvider(), regionWidth, regionHeight, newlyComputedWindowCount);
-            cacheHeightmap(key, data);
-            PENDING.remove(key);
-            return data;
+                long newlyComputedWindowCount = computedWindowCountAfter - computedWindowCountBefore;
+                trace.tag("computed_windows", newlyComputedWindowCount);
+                trace.tag("provider", OnnxModel.getResolvedInferenceProvider());
+                int regionWidth = j2 - j1;
+                int regionHeight = i2 - i1;
+                LOG.info(
+                        "Terrain Diffusion ({}) finished generating region {}x{} ({} newly computed windows)",
+                        OnnxModel.getResolvedInferenceProvider(), regionWidth, regionHeight, newlyComputedWindowCount);
+                if (CACHE_EPOCH.get() == generationEpoch) cacheHeightmap(key, data);
+                PENDING.remove(key, taskReference.get());
+                return data;
+            }
         });
+        taskReference.set(task);
         Future<HeightmapData> existing = PENDING.putIfAbsent(key, task);
+        PerformanceTelemetry.recordCache("terrain.pending", existing != null);
         FutureTask<HeightmapData> toRun = (existing == null) ? task : (FutureTask<HeightmapData>) existing;
         if (existing == null) {
             int regionWidth = j2 - j1;
@@ -307,12 +422,12 @@ public final class LocalTerrainProvider {
             LOG.info(
                     "Terrain Diffusion ({}) uncached region requested: ({}, {})-({}, {}) size {}x{}",
                     OnnxModel.getResolvedInferenceProvider(), j1, i1, j2, i2, regionWidth, regionHeight);
-            INFERENCE_EXECUTOR.submit(toRun);
+            terrainExecutor.submit(toRun);
         }
         try {
             return toRun.get();
         } catch (Exception e) {
-            PENDING.remove(key);
+            PENDING.remove(key, toRun);
             throw new RuntimeException("Terrain tile failed: " + key, e);
         }
     }
@@ -321,6 +436,7 @@ public final class LocalTerrainProvider {
         CACHE.clear();
         CACHE_BYTES.set(0L);
         PENDING.clear();
+        CACHE_EPOCH.incrementAndGet();
     }
 
     private static void cacheHeightmap(CacheKey key, HeightmapData data) {
@@ -334,7 +450,9 @@ public final class LocalTerrainProvider {
     }
 
     private static void evictLruIfNeeded(long retainedBytes) {
-        if (CACHE.size() <= MAX_CACHE_ENTRIES && retainedBytes <= MAX_CACHE_BYTES) {
+        int maximumEntries = TerrainDiffusionConfig.terrainRegionCacheMaxEntries();
+        long maximumBytes = TerrainDiffusionConfig.terrainRegionCacheMaxBytes();
+        if (CACHE.size() <= maximumEntries && retainedBytes <= maximumBytes) {
             return;
         }
 
@@ -342,7 +460,7 @@ public final class LocalTerrainProvider {
                 .sorted(Comparator.comparingLong(e -> e.getValue().lastAccessed.get()))
                 .map(Map.Entry::getKey)
                 .forEach(key -> {
-                    if (CACHE.size() <= MAX_CACHE_ENTRIES && CACHE_BYTES.get() <= MAX_CACHE_BYTES) {
+                    if (CACHE.size() <= maximumEntries && CACHE_BYTES.get() <= maximumBytes) {
                         return;
                     }
                     CacheEntry removed = CACHE.remove(key);
@@ -354,22 +472,25 @@ public final class LocalTerrainProvider {
 
     private static long estimateHeightmapBytes(HeightmapData data) {
         if (data == null) return 0L;
-        return estimateShortMatrixBytes(data.heightmap)
-                + estimateShortMatrixBytes(data.biomeIndexes)
-                + estimateShortMatrixBytes(data.riverWater)
-                + estimateShortMatrixBytes(data.riverWaterSurface)
-                + 64L;
+        return estimateShortArrayBytes(data.heightmap)
+                + estimateShortArrayBytes(data.biomeIndexes)
+                + estimateByteArrayBytes(data.riverWater)
+                + estimateShortArrayBytes(data.riverWaterSurface)
+                + estimateIntArrayBytes(data.terrainY)
+                + estimateIntArrayBytes(data.waterY)
+                + 96L;
     }
 
-    private static long estimateShortMatrixBytes(short[][] values) {
-        if (values == null) return 0L;
-        long bytes = 16L + (long) values.length * Long.BYTES;
-        for (short[] row : values) {
-            if (row != null) {
-                bytes += 16L + (long) row.length * Short.BYTES;
-            }
-        }
-        return bytes;
+    private static long estimateShortArrayBytes(short[] values) {
+        return values == null ? 0L : 16L + (long) values.length * Short.BYTES;
+    }
+
+    private static long estimateByteArrayBytes(byte[] values) {
+        return values == null ? 0L : 16L + values.length;
+    }
+
+    private static long estimateIntArrayBytes(int[] values) {
+        return values == null ? 0L : 16L + (long) values.length * Integer.BYTES;
     }
 
     // =========================================================================
@@ -430,6 +551,10 @@ public final class LocalTerrainProvider {
     /** Generate exactly one fixed native hydrology tile, including its fixed native analysis halo. */
     private HydrologyProvider.HydrologyTile computeHydrologyTile(
             int coreI0, int coreJ0, int coreSize, int halo) {
+        try (PerformanceTelemetry.TraceScope trace = PerformanceTelemetry.beginTrace(
+                "hydrology_tile", instanceSeed, coreI0, coreJ0, coreSize, coreSize, 1)) {
+        trace.tag("provider", OnnxModel.getResolvedInferenceProvider());
+        trace.tag("analysis_halo", halo);
         int analysisI0 = coreI0 - halo;
         int analysisJ0 = coreJ0 - halo;
         int analysisI1 = coreI0 + coreSize + halo;
@@ -437,28 +562,29 @@ public final class LocalTerrainProvider {
         int analysisHeight = analysisI1 - analysisI0;
         int analysisWidth = analysisJ1 - analysisJ0;
 
-        float[][] raw = pipeline.get(analysisI0, analysisJ0, analysisI1, analysisJ1, true);
+        float[][] raw = runPipeline(analysisI0, analysisJ0, analysisI1, analysisJ1, true);
         float[] elevation = raw[0];
         float[] climate = raw[1];
-        short[] sourceBiomes = BiomeClassifier.classify(
+        float[] paddedElevation = padElevationOnePixel(elevation, analysisHeight, analysisWidth);
+        byte[] hydrologyClasses = BiomeClassifier.classifyHydrology(
                 elevation,
                 climate,
                 analysisI0,
                 analysisJ0,
-                padElevationOnePixel(elevation, analysisHeight, analysisWidth),
+                paddedElevation,
                 analysisHeight,
                 analysisWidth,
-                NATIVE_RESOLUTION);
-        FluvialRiverNetwork.RiverResult padded = FluvialRiverNetwork.build(
-                analysisI0, analysisJ0, elevation, climate, sourceBiomes,
-                analysisHeight, analysisWidth, NATIVE_RESOLUTION);
+                nativeResolution);
+        FluvialRiverNetwork.RiverResult padded = FluvialRiverNetwork.buildWithClasses(
+                analysisI0, analysisJ0, elevation, climate, hydrologyClasses,
+                analysisHeight, analysisWidth, nativeResolution);
         float[] coreElevation = padded.cropAdjustedElevation(halo, halo, coreSize, coreSize);
         float[] coreClimate = cropClimate(climate, analysisHeight, analysisWidth,
                 halo, halo, coreSize, coreSize);
         float[] classifierElevation = padded.cropAdjustedElevation(
                 halo - 1, halo - 1, coreSize + 2, coreSize + 2);
         short[] biomes = BiomeClassifier.classify(coreElevation, coreClimate,
-                coreI0, coreJ0, classifierElevation, coreSize, coreSize, NATIVE_RESOLUTION);
+                coreI0, coreJ0, classifierElevation, coreSize, coreSize, nativeResolution);
         FluvialRiverNetwork.applyRiverBiomesFromWindow(
                 biomes, coreClimate, padded, halo, halo, coreSize, coreSize);
 
@@ -498,6 +624,7 @@ public final class LocalTerrainProvider {
                 coreSize,
                 coreSize
         );
+        }
     }
 
     /**
@@ -517,7 +644,7 @@ public final class LocalTerrainProvider {
         int expandedJ2 = j2 + border;
         int expandedHeight = height + border * 2;
         int expandedWidth = width + border * 2;
-        float pixelSizeM = NATIVE_RESOLUTION / scale;
+        float pixelSizeM = nativeResolution / scale;
 
         UpsampledTerrainSample sample = sampleUpsampledTerrain(
                 expandedI1, expandedJ1, expandedI2, expandedJ2, scale);
@@ -888,7 +1015,7 @@ public final class LocalTerrainProvider {
 
     private float[] sampleClimate(int i1, int j1, int i2, int j2, int scale) {
         if (scale <= 1) {
-            return pipeline.get(i1, j1, i2, j2, true)[1];
+            return runPipeline(i1, j1, i2, j2, true)[1];
         }
         return sampleUpsampledTerrain(i1, j1, i2, j2, scale).climate();
     }
@@ -912,11 +1039,11 @@ public final class LocalTerrainProvider {
         int nativeHeight = i2p - i1p;
         int nativeWidth = j2p - j1p;
 
-        float[][] raw = pipeline.get(i1p, j1p, i2p, j2p, true);
-        float[][] nativeElevation = to2D(raw[0], nativeHeight, nativeWidth);
+        float[][] raw = runPipeline(i1p, j1p, i2p, j2p, true);
         int upHeight = nativeHeight * scale;
         int upWidth = nativeWidth * scale;
-        float[][] upscaledElevation = LaplacianUtils.bilinearResize(nativeElevation, upHeight, upWidth);
+        float[] upscaledElevation = LaplacianUtils.bilinearResize(
+                raw[0], nativeHeight, nativeWidth, upHeight, upWidth);
 
         int nativePadUp = 2 * scale;
         int offsetI = i1 - i1n * scale;
@@ -924,10 +1051,10 @@ public final class LocalTerrainProvider {
         int cropI = nativePadUp + offsetI;
         int cropJ = nativePadUp + offsetJ;
 
-        float[] elevation = cropFlat(upscaledElevation, cropI, cropJ,
-                height, width, upHeight, upWidth);
-        float[] elevationWithBorder = cropFlat(upscaledElevation, cropI - 1, cropJ - 1,
-                height + 2, width + 2, upHeight, upWidth);
+        float[] elevation = cropFlat(upscaledElevation, upHeight, upWidth,
+                cropI, cropJ, height, width);
+        float[] elevationWithBorder = cropFlat(upscaledElevation, upHeight, upWidth,
+                cropI - 1, cropJ - 1, height + 2, width + 2);
         float[] climate = upsampleClimate(raw[1], nativeHeight, nativeWidth,
                 cropI, cropJ, height, width, scale, upHeight, upWidth);
         return new UpsampledTerrainSample(elevation, elevationWithBorder, climate);
@@ -943,9 +1070,9 @@ public final class LocalTerrainProvider {
                                        int i1, int j1, int H, int W, float pixelSizeM) {
         float[] slopeGradient = sobelGradient(elevPadded, H + 2, W + 2, H, W);
         float[] elevOut = elevSmooth.clone();
-        float normFactor = 40f * pixelSizeM / NATIVE_RESOLUTION;
-        float ampC = 100f * pixelSizeM / NATIVE_RESOLUTION;
-        float ampF = 70f  * pixelSizeM / NATIVE_RESOLUTION;
+        float normFactor = 40f * pixelSizeM / nativeResolution;
+        float ampC = 100f * pixelSizeM / nativeResolution;
+        float ampF = 70f  * pixelSizeM / nativeResolution;
 
         for (int r = 0; r < H; r++) {
             for (int c = 0; c < W; c++) {
@@ -989,15 +1116,15 @@ public final class LocalTerrainProvider {
                                             int cropI1, int cropJ1, int H, int W,
                                             int scale, int upH, int upW) {
         if (climNative == null) return null;
-        float[] result = new float[4 * H * W];
-        for (int ch = 0; ch < 4; ch++) {
-            float[][] chNative = new float[nH][nW];
-            for (int r = 0; r < nH; r++)
-                System.arraycopy(climNative, ch * nH * nW + r * nW, chNative[r], 0, nW);
-            float[][] chUp = LaplacianUtils.bilinearResize(chNative, upH, upW);
-            for (int r = 0; r < H; r++)
-                for (int c = 0; c < W; c++)
-                    result[ch * H * W + r * W + c] = chUp[cropI1 + r][cropJ1 + c];
+        int nativePlane = Math.multiplyExact(nH, nW);
+        int outputPlane = Math.multiplyExact(H, W);
+        float[] result = new float[Math.multiplyExact(4, outputPlane)];
+        float[] nativeChannel = new float[nativePlane];
+        for (int channel = 0; channel < 4; channel++) {
+            System.arraycopy(climNative, channel * nativePlane, nativeChannel, 0, nativePlane);
+            float[] upsampled = LaplacianUtils.bilinearResize(nativeChannel, nH, nW, upH, upW);
+            copyCroppedPlane(upsampled, upH, upW, cropI1, cropJ1,
+                    result, channel * outputPlane, H, W);
         }
         return result;
     }
@@ -1017,20 +1144,23 @@ public final class LocalTerrainProvider {
         return out;
     }
 
-    private static float[] cropFlat(float[][] src, int r0, int c0, int H, int W, int srcH, int srcW) {
-        float[] out = new float[H * W];
-        for (int r = 0; r < H; r++) {
-            int sr = Math.max(0, Math.min(srcH - 1, r0 + r));
-            for (int c = 0; c < W; c++)
-                out[r * W + c] = src[sr][Math.max(0, Math.min(srcW - 1, c0 + c))];
+    private static void copyCroppedPlane(float[] src, int srcH, int srcW,
+                                         int row0, int col0, float[] dst, int dstOffset,
+                                         int height, int width) {
+        boolean columnsInBounds = col0 >= 0 && col0 + width <= srcW;
+        for (int row = 0; row < height; row++) {
+            int sourceRow = Math.max(0, Math.min(srcH - 1, row0 + row));
+            int targetOffset = dstOffset + row * width;
+            if (columnsInBounds) {
+                System.arraycopy(src, sourceRow * srcW + col0, dst, targetOffset, width);
+            } else {
+                int sourceOffset = sourceRow * srcW;
+                for (int col = 0; col < width; col++) {
+                    int sourceCol = Math.max(0, Math.min(srcW - 1, col0 + col));
+                    dst[targetOffset + col] = src[sourceOffset + sourceCol];
+                }
+            }
         }
-        return out;
-    }
-
-    private static float[][] to2D(float[] flat, int H, int W) {
-        float[][] a = new float[H][W];
-        for (int r = 0; r < H; r++) System.arraycopy(flat, r * W, a[r], 0, W);
-        return a;
     }
 
     private static float[] cropClimate(float[] src, int srcH, int srcW, int row0, int col0, int H, int W) {
@@ -1065,21 +1195,9 @@ public final class LocalTerrainProvider {
 
     private static HeightmapData buildHeightmapData(short[] elevFlat, short[] biomeFlat, byte[] waterMask,
                                                      short[] waterSurface, int H, int W) {
-        short[][] heightmap = new short[H][W];
-        short[][] biomeIndexes = new short[H][W];
-        short[][] riverWater = waterMask != null ? new short[H][W] : null;
-        short[][] riverWaterSurface = waterSurface != null ? new short[H][W] : null;
-        for (int row = 0; row < H; row++) {
-            int offset = row * W;
-            System.arraycopy(elevFlat, offset, heightmap[row], 0, W);
-            if (biomeFlat != null) System.arraycopy(biomeFlat, offset, biomeIndexes[row], 0, W);
-            for (int col = 0; col < W; col++) {
-                int index = offset + col;
-                if (riverWater != null) riverWater[row][col] = (short) (waterMask[index] & 0xFF);
-                if (riverWaterSurface != null) riverWaterSurface[row][col] = waterSurface[index];
-            }
-        }
-        return new HeightmapData(heightmap, biomeIndexes, riverWater, riverWaterSurface, W, H);
+        int cells = Math.multiplyExact(H, W);
+        short[] biomes = biomeFlat != null ? biomeFlat : new short[cells];
+        return new HeightmapData(elevFlat, biomes, waterMask, waterSurface, W, H);
     }
 
     private static float[] shortsToFloats(short[] values) {
@@ -1104,28 +1222,20 @@ public final class LocalTerrainProvider {
 
     private static HeightmapData buildHeightmapData(float[] elevFlat, short[] biomeFlat, byte[] waterMask,
                                                     float[] waterSurface, int H, int W) {
-        short[][] heightmap = new short[H][W];
-        short[][] biomeIndexes = new short[H][W];
-        short[][] riverWater = waterMask != null ? new short[H][W] : null;
-        short[][] riverWaterSurface = waterSurface != null ? new short[H][W] : null;
-        for (int r = 0; r < H; r++) {
-            for (int c = 0; c < W; c++) {
-                int idx = r * W + c;
-                float e = elevFlat[idx];
-                heightmap[r][c] = clampTerrainElevationToShort(e);
-                biomeIndexes[r][c] = biomeFlat != null ? biomeFlat[idx] : 0;
-                if (riverWater != null) {
-                    riverWater[r][c] = (short) (waterMask[idx] & 0xFF);
-                }
-                if (riverWaterSurface != null) {
-                    float surface = waterSurface[idx];
-                    riverWaterSurface[r][c] = Float.isFinite(surface)
-                            ? clampWaterElevationToShort(surface)
-                            : HeightmapData.NO_FLUVIAL_WATER;
-                }
+        int cells = Math.multiplyExact(H, W);
+        short[] heightmap = new short[cells];
+        short[] biomeIndexes = biomeFlat != null ? biomeFlat : new short[cells];
+        short[] riverWaterSurface = waterSurface != null ? new short[cells] : null;
+        for (int index = 0; index < cells; index++) {
+            heightmap[index] = clampTerrainElevationToShort(elevFlat[index]);
+            if (riverWaterSurface != null) {
+                float surface = waterSurface[index];
+                riverWaterSurface[index] = Float.isFinite(surface)
+                        ? clampWaterElevationToShort(surface)
+                        : HeightmapData.NO_FLUVIAL_WATER;
             }
         }
-        return new HeightmapData(heightmap, biomeIndexes, riverWater, riverWaterSurface, W, H);
+        return new HeightmapData(heightmap, biomeIndexes, waterMask, riverWaterSurface, W, H);
     }
 
     private static short clampTemperatureCentiToShort(float temperatureC) {

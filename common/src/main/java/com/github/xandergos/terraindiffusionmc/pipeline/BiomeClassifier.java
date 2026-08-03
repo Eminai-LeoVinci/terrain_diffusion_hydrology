@@ -1,7 +1,11 @@
 package com.github.xandergos.terraindiffusionmc.pipeline;
 
 import com.github.xandergos.terraindiffusionmc.biome.TerrainBiomeCatalog;
-import com.github.xandergos.terraindiffusionmc.biome.TerrainClimateSample;
+import com.github.xandergos.terraindiffusionmc.hydrology.FluvialRiverNetwork;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceStage;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceTelemetry;
+
+import java.util.Arrays;
 
 /**
  * Climate-based biome classifier.
@@ -67,93 +71,147 @@ public final class BiomeClassifier {
      */
     public static short[] classify(float[] elev, float[] climate, int i0, int j0,
                                     float[] elevPadded, int H, int W, float pixelSizeM) {
-        short[] out = new short[H * W];
-        for (int i = 0; i < H * W; i++) out[i] = TerrainBiomeCatalog.PLAINS;
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.BIOMES)) {
+            int cells = Math.multiplyExact(H, W);
+            short[] out = new short[cells];
+            Arrays.fill(out, TerrainBiomeCatalog.PLAINS);
 
-        if (climate == null || climate.length < 4 * H * W) {
+            if (climate == null || climate.length < 4 * cells) {
+                return out;
+            }
+
+            float[] slopeRatio = computeSlopeRatio(elevPadded, H, W, pixelSizeM);
+            CoastlineIntegral coastline = CoastlineIntegral.build(elev, H, W);
+            MutableClimateSample sample = new MutableClimateSample();
+
+            for (int r = 0; r < H; r++) {
+                int rowOffset = r * W;
+                float ny = i0 + r;
+                for (int c = 0; c < W; c++) {
+                    int idx = rowOffset + c;
+                    float nx = j0 + c;
+                    float tempNoise = 0.4f * TEMP_NOISE.GetNoise(nx, ny)
+                            + 0.2f * TEMP_NOISE_FINE.GetNoise(nx, ny);
+                    float precipNoiseFactor = 1.0f + 0.2f * PRECIP_NOISE.GetNoise(nx, ny);
+                    float snowNoise = 3.0f * SNOW_NOISE.GetNoise(nx, ny)
+                            + 2.0f * SNOW_NOISE_FINE.GetNoise(nx, ny);
+                    float variantNoise = BIOME_VARIANT_NOISE.GetNoise(nx, ny);
+                    float cherryNoise = CHERRY_GROVE_NOISE.GetNoise(nx, ny);
+                    float paleNoise = PALE_GARDEN_NOISE.GetNoise(nx, ny);
+                    float clearingNoise = FOREST_CLEARING_NOISE.GetNoise(nx, ny);
+                    float flowerNoise = FLOWER_PATCH_NOISE.GetNoise(nx, ny);
+                    boolean coastlineCandidate = coastline.isCandidate(
+                            r, c, elev[idx], slopeRatio[idx]);
+                    out[idx] = classifyPixel(elev[idx], climate, H, W, idx, tempNoise,
+                            precipNoiseFactor, snowNoise, variantNoise, cherryNoise, paleNoise,
+                            clearingNoise, flowerNoise, slopeRatio[idx], coastlineCandidate, sample);
+                }
+            }
+
+            smoothIsolatedTransitions(out, H, W);
+            smoothOrganicTransitions(out, H, W);
+            return out;
+        }
+    }
+
+    /**
+     * Produces only the compact ecological classes required by drainage routing.
+     * It deliberately skips shoreline detection and neighbourhood smoothing.
+     */
+    public static byte[] classifyHydrology(float[] elev, float[] climate, int i0, int j0,
+                                           float[] elevPadded, int H, int W, float pixelSizeM) {
+        int cells = Math.multiplyExact(H, W);
+        byte[] out = new byte[cells];
+        if (climate == null || climate.length < 4 * cells) {
             return out;
         }
 
-        float[] tempNoise = new float[H * W];
-        float[] precipNoiseFact = new float[H * W];
-        float[] snowNoise = new float[H * W];
-        float[] variantNoise = new float[H * W];
-        float[] cherryNoise = new float[H * W];
-        float[] paleNoise = new float[H * W];
-        float[] clearingNoise = new float[H * W];
-        float[] flowerNoise = new float[H * W];
-
         for (int r = 0; r < H; r++) {
+            int rowOffset = r * W;
+            float ny = i0 + r;
             for (int c = 0; c < W; c++) {
-                int idx = r * W + c;
-                float nx = j0 + c, ny = i0 + r;
-                float tnc = TEMP_NOISE.GetNoise(nx, ny);
-                float tnf = TEMP_NOISE_FINE.GetNoise(nx, ny);
-                tempNoise[idx] = 0.4f * tnc + 0.2f * tnf;
+                int index = rowOffset + c;
+                float elevation = elev[index];
+                if (elevation <= 0.0f) continue;
 
-                float pn = PRECIP_NOISE.GetNoise(nx, ny);
-                precipNoiseFact[idx] = 1.0f + 0.2f * pn;
+                float nx = j0 + c;
+                float temperature = climate[index]
+                        + 0.4f * TEMP_NOISE.GetNoise(nx, ny)
+                        + 0.2f * TEMP_NOISE_FINE.GetNoise(nx, ny);
+                float precipitation = Math.max(0.0f, climate[2 * cells + index])
+                        * (1.0f + 0.2f * PRECIP_NOISE.GetNoise(nx, ny));
+                float temperatureSeasonality = climate[cells + index] / 100.0f;
+                float precipitationCv = climate[3 * cells + index];
 
-                float snc = SNOW_NOISE.GetNoise(nx, ny);
-                float snf = SNOW_NOISE_FINE.GetNoise(nx, ny);
-                snowNoise[idx] = 3.0f * snc + 2.0f * snf;
+                float effectiveTemperature = Math.max(0.0f,
+                        temperature + 0.5f * temperatureSeasonality);
+                float potentialEvapotranspiration = Math.max(250.0f,
+                        250.0f + 25.0f * effectiveTemperature
+                                + 0.7f * effectiveTemperature * effectiveTemperature);
+                float moisture = precipitation / Math.max(1.0f, potentialEvapotranspiration);
+                moisture *= 1.0f - 0.35f * clamp01(precipitationCv / 100.0f);
 
-                variantNoise[idx] = BIOME_VARIANT_NOISE.GetNoise(nx, ny);
-                cherryNoise[idx] = CHERRY_GROVE_NOISE.GetNoise(nx, ny);
-                paleNoise[idx] = PALE_GARDEN_NOISE.GetNoise(nx, ny);
-                clearingNoise[idx] = FOREST_CLEARING_NOISE.GetNoise(nx, ny);
-                flowerNoise[idx] = FLOWER_PATCH_NOISE.GetNoise(nx, ny);
+                float amplitude = temperatureSeasonality * 1.414f;
+                float growingSeason;
+                if (amplitude < 0.1f) {
+                    growingSeason = temperature > 5.0f ? 365.0f : 0.0f;
+                } else {
+                    float threshold = (5.0f - temperature) / amplitude;
+                    if (threshold <= -1.0f) growingSeason = 365.0f;
+                    else if (threshold >= 1.0f) growingSeason = 0.0f;
+                    else growingSeason = 365.0f * (0.5f
+                            - (float) Math.asin(clamp(threshold, -1.0f, 1.0f)) / (float) Math.PI);
+                }
+                float treeMoisture = moisture
+                        * clamp01((growingSeason - 60.0f) / 90.0f);
+                boolean highland = elevation > 900.0f;
+                boolean mountains = elevation > 2500.0f;
+                boolean warm = temperature >= 20.0f;
+                boolean hot = temperature >= 26.0f;
+
+                if (warm && treeMoisture < 0.20f && moisture < 0.18f
+                        && precipitation < 220.0f && !highland) {
+                    out[index] = FluvialRiverNetwork.HYDROLOGY_CLASS_DESERT;
+                    continue;
+                }
+
+                boolean aridLowland = warm && treeMoisture < 0.50f
+                        && (moisture < 0.32f || precipitation < 420.0f);
+                boolean aridHighland = mountains && warm && treeMoisture >= 0.50f;
+                if (aridLowland || aridHighland) {
+                    out[index] = FluvialRiverNetwork.HYDROLOGY_CLASS_ARID;
+                    continue;
+                }
+
+                boolean hotJungle = hot && treeMoisture >= 0.50f && moisture >= 0.45f;
+                boolean warmWetland = warm && !highland && treeMoisture >= 0.80f
+                        && moisture >= 0.75f && precipitation >= 650.0f;
+                boolean warmRainforest = warm && treeMoisture >= 1.30f;
+                if (hotJungle || warmWetland || warmRainforest) {
+                    out[index] = FluvialRiverNetwork.HYDROLOGY_CLASS_WETLAND;
+                }
             }
         }
-
-        float[] slopeRatio = computeSlopeRatio(elevPadded, H, W, pixelSizeM);
-
-        for (int r = 0; r < H; r++) {
-            for (int c = 0; c < W; c++) {
-                int idx = r * W + c;
-                boolean coastline = isCoastlineCandidate(elev, H, W, r, c, elev[idx], slopeRatio[idx]);
-                out[idx] = classifyPixel(elev[idx], climate, H, W, idx, tempNoise[idx],
-                        precipNoiseFact[idx], snowNoise[idx], variantNoise[idx], cherryNoise[idx], paleNoise[idx],
-                        clearingNoise[idx], flowerNoise[idx], slopeRatio[idx], coastline);
-            }
-        }
-        smoothIsolatedTransitions(out, H, W);
-        smoothOrganicTransitions(out, H, W);
         return out;
     }
 
     private static void smoothIsolatedTransitions(short[] biomes, int H, int W) {
         short[] src = biomes.clone();
+        int[] counts = new int[TerrainBiomeCatalog.THE_VOID + 1];
+        short[] touched = new short[9];
         for (int r = 1; r < H - 1; r++) {
             for (int c = 1; c < W - 1; c++) {
                 int idx = r * W + c;
                 short current = src[idx];
                 if (isHardBoundaryBiome(current)) continue;
 
-                int same = 0;
-                short best = current;
-                int bestCount = 0;
-                for (int dr = -1; dr <= 1; dr++) {
-                    for (int dc = -1; dc <= 1; dc++) {
-                        short candidate = src[(r + dr) * W + (c + dc)];
-                        if (candidate == current) same++;
-                        if (isHardBoundaryBiome(candidate)) continue;
-                        int count = 0;
-                        for (int er = -1; er <= 1; er++) {
-                            for (int ec = -1; ec <= 1; ec++) {
-                                if (src[(r + er) * W + (c + ec)] == candidate) count++;
-                            }
-                        }
-                        if (count > bestCount) {
-                            bestCount = count;
-                            best = candidate;
-                        }
-                    }
-                }
+                int packed = dominantNeighbourhood(src, W, r, c, 1, current,
+                        false, counts, touched);
+                short best = (short) (packed & 0x7F);
+                int bestCount = (packed >>> 7) & 0x1F;
+                int currentCount = (packed >>> 12) & 0x1F;
 
-                // Remove isolated one/two-pixel biome speckles while keeping real
-                // biome pockets and hard coast/water/mountain boundaries intact.
-                if (same <= 2 && best != current && bestCount >= 5) {
+                if (currentCount <= 2 && best != current && bestCount >= 5) {
                     biomes[idx] = best;
                 }
             }
@@ -162,45 +220,26 @@ public final class BiomeClassifier {
 
     private static void smoothOrganicTransitions(short[] biomes, int H, int W) {
         short[] src = biomes.clone();
+        int[] counts = new int[TerrainBiomeCatalog.THE_VOID + 1];
+        short[] touched = new short[25];
 
-        // 3x3 local majority. This rounds off jagged edges and creates
-        // less blocky transitions without touching coast/ocean/peak boundaries.
         for (int r = 1; r < H - 1; r++) {
             for (int c = 1; c < W - 1; c++) {
                 int idx = r * W + c;
                 short current = src[idx];
                 if (!isBlendableLandBiome(current)) continue;
 
-                short best = current;
-                int bestCount = 0;
-                int currentCount = 0;
-                for (int dr = -1; dr <= 1; dr++) {
-                    for (int dc = -1; dc <= 1; dc++) {
-                        short candidate = src[(r + dr) * W + (c + dc)];
-                        if (!isBlendableLandBiome(candidate)) continue;
-                        int count = 0;
-                        for (int er = -1; er <= 1; er++) {
-                            for (int ec = -1; ec <= 1; ec++) {
-                                short neighbour = src[(r + er) * W + (c + ec)];
-                                if (neighbour == candidate) count++;
-                            }
-                        }
-                        if (candidate == current) currentCount = Math.max(currentCount, count);
-                        if (count > bestCount) {
-                            bestCount = count;
-                            best = candidate;
-                        }
-                    }
-                }
-
+                int packed = dominantNeighbourhood(src, W, r, c, 1, current,
+                        true, counts, touched);
+                short best = (short) (packed & 0x7F);
+                int bestCount = (packed >>> 7) & 0x1F;
+                int currentCount = (packed >>> 12) & 0x1F;
                 if (best != current && bestCount >= 6 && currentCount <= 3) {
                     biomes[idx] = best;
                 }
             }
         }
 
-        // Broader 5x5 dominant-region smoothing. This reduces square
-        // patchwork inside inland biome masses while keeping distinct pockets.
         src = biomes.clone();
         for (int r = 2; r < H - 2; r++) {
             for (int c = 2; c < W - 2; c++) {
@@ -208,33 +247,56 @@ public final class BiomeClassifier {
                 short current = src[idx];
                 if (!isBlendableLandBiome(current)) continue;
 
-                short best = current;
-                int bestCount = 0;
-                int currentCount = 0;
-                for (int dr = -2; dr <= 2; dr++) {
-                    for (int dc = -2; dc <= 2; dc++) {
-                        short candidate = src[(r + dr) * W + (c + dc)];
-                        if (!isBlendableLandBiome(candidate)) continue;
-                        int count = 0;
-                        for (int er = -2; er <= 2; er++) {
-                            for (int ec = -2; ec <= 2; ec++) {
-                                short neighbour = src[(r + er) * W + (c + ec)];
-                                if (neighbour == candidate) count++;
-                            }
-                        }
-                        if (candidate == current) currentCount = Math.max(currentCount, count);
-                        if (count > bestCount) {
-                            bestCount = count;
-                            best = candidate;
-                        }
-                    }
-                }
-
+                int packed = dominantNeighbourhood(src, W, r, c, 2, current,
+                        true, counts, touched);
+                short best = (short) (packed & 0x7F);
+                int bestCount = (packed >>> 7) & 0x1F;
+                int currentCount = (packed >>> 12) & 0x1F;
                 if (best != current && bestCount >= 15 && currentCount <= 7) {
                     biomes[idx] = best;
                 }
             }
         }
+    }
+
+    /**
+     * Counts each cell in the neighbourhood exactly once. The packed result stores
+     * biome id, dominant count and current-biome count without allocating a helper object.
+     */
+    private static int dominantNeighbourhood(short[] src, int width, int row, int col, int radius,
+                                             short current, boolean blendableOnly,
+                                             int[] counts, short[] touched) {
+        int touchedCount = 0;
+        for (int dr = -radius; dr <= radius; dr++) {
+            int offset = (row + dr) * width + col - radius;
+            for (int dc = -radius; dc <= radius; dc++) {
+                short candidate = src[offset + dc + radius];
+                boolean accepted = blendableOnly
+                        ? isBlendableLandBiome(candidate)
+                        : !isHardBoundaryBiome(candidate);
+                if (!accepted) continue;
+                int biome = candidate & 0xFFFF;
+                if (counts[biome]++ == 0) {
+                    touched[touchedCount++] = candidate;
+                }
+            }
+        }
+
+        short best = current;
+        int bestCount = 0;
+        for (int index = 0; index < touchedCount; index++) {
+            short candidate = touched[index];
+            int count = counts[candidate & 0xFFFF];
+            if (count > bestCount) {
+                bestCount = count;
+                best = candidate;
+            }
+        }
+        int currentCount = counts[current & 0xFFFF];
+        for (int index = 0; index < touchedCount; index++) {
+            counts[touched[index] & 0xFFFF] = 0;
+        }
+        return (best & 0x7F) | (bestCount << 7) | (currentCount << 12);
     }
 
     private static boolean isBlendableLandBiome(short biome) {
@@ -266,7 +328,8 @@ public final class BiomeClassifier {
 
     private static short classifyPixel(float elevation, float[] climate, int H, int W, int idx,
                                        float tempNoise, float precipNoiseFactor, float snowNoise,
-                                       float variantNoise, float cherryNoise, float paleNoise, float clearingNoise, float flowerNoise, float slope, boolean coastline) {
+                                       float variantNoise, float cherryNoise, float paleNoise, float clearingNoise, float flowerNoise,
+                                       float slope, boolean coastline, MutableClimateSample sample) {
         float altM = Math.max(0f, elevation);
 
         // Climate channels: [0]=temp, [1]=t_season, [2]=precip, [3]=p_cv
@@ -352,7 +415,7 @@ public final class BiomeClassifier {
         boolean warm = temp >= 20f && temp < 26f;
         boolean hot = temp >= 26f;
 
-        TerrainClimateSample sample = new TerrainClimateSample(altM, temp, tSeason, precip, pCV,
+        sample.set(altM, temp, tSeason, precip, pCV,
                 treeMoisture, aridity, treeMoisture, treeCoverage, sparsity, slope, growingSeason,
                 isOcean, hasSnow, slopeBare, mountains, lowland);
 
@@ -384,13 +447,13 @@ public final class BiomeClassifier {
         return TerrainBiomeCatalog.WARM_OCEAN;
     }
 
-    private static short selectBeach(TerrainClimateSample sample, boolean snowy, boolean stony) {
+    private static short selectBeach(MutableClimateSample sample, boolean snowy, boolean stony) {
         if (stony || sample.slope() > 0.28f) return TerrainBiomeCatalog.STONY_SHORE;
         if (snowy || sample.temperatureC() < 1f) return TerrainBiomeCatalog.SNOWY_BEACH;
         return TerrainBiomeCatalog.BEACH;
     }
 
-    private static short selectMountain(TerrainClimateSample sample, boolean frozen, boolean cold, boolean cool,
+    private static short selectMountain(MutableClimateSample sample, boolean frozen, boolean cold, boolean cool,
                                         boolean warm, boolean hot, boolean barren, boolean treesNone,
                                         boolean treesSparse, boolean treesForest, boolean treesDense,
                                         boolean treesRainforest, float variantNoise, float cherryNoise) {
@@ -437,7 +500,7 @@ public final class BiomeClassifier {
         return TerrainBiomeCatalog.MEADOW;
     }
 
-    private static short selectLowland(TerrainClimateSample sample, boolean frozen, boolean cold, boolean cool,
+    private static short selectLowland(MutableClimateSample sample, boolean frozen, boolean cold, boolean cool,
                                        boolean temperate, boolean warm, boolean hot, boolean barren,
                                        boolean treesNone, boolean treesSparse, boolean treesForest,
                                        boolean treesDense, boolean treesRainforest, boolean highland,
@@ -535,7 +598,7 @@ public final class BiomeClassifier {
         return TerrainBiomeCatalog.FOREST;
     }
 
-    private static boolean isOpenClearingCandidate(TerrainClimateSample sample, float clearingNoise, boolean denseContext) {
+    private static boolean isOpenClearingCandidate(MutableClimateSample sample, float clearingNoise, boolean denseContext) {
         if (sample.temperatureC() < 5f || sample.temperatureC() > 23f) return false;
         if (sample.moisture() < 0.52f || sample.moisture() > 1.35f) return false;
         if (sample.precipitationMm() < 380f || sample.slope() > 0.38f) return false;
@@ -548,7 +611,7 @@ public final class BiomeClassifier {
         return clearingNoise > threshold;
     }
 
-    private static short selectOpenFlowerPatch(TerrainClimateSample sample, boolean highland, float flowerNoise, float variantNoise) {
+    private static short selectOpenFlowerPatch(MutableClimateSample sample, boolean highland, float flowerNoise, float variantNoise) {
         if (highland || sample.elevationM() > 850f) {
             return flowerNoise > 0.64f ? TerrainBiomeCatalog.FLOWER_FOREST : TerrainBiomeCatalog.MEADOW;
         }
@@ -561,7 +624,7 @@ public final class BiomeClassifier {
         return TerrainBiomeCatalog.PLAINS;
     }
 
-    private static boolean isCherryCandidate(TerrainClimateSample sample, float cherryNoise, boolean highlandContext) {
+    private static boolean isCherryCandidate(MutableClimateSample sample, float cherryNoise, boolean highlandContext) {
         if (sample.temperatureC() < 6f || sample.temperatureC() > 18.5f) return false;
         if (sample.moisture() < 0.58f || sample.moisture() > 1.35f) return false;
         if (sample.precipitationMm() < 360f || sample.precipitationMm() > 2600f) return false;
@@ -576,7 +639,7 @@ public final class BiomeClassifier {
         return cherryNoise > threshold;
     }
 
-    private static boolean isPaleGardenCandidate(TerrainClimateSample sample, float paleNoise, boolean denseContext) {
+    private static boolean isPaleGardenCandidate(MutableClimateSample sample, float paleNoise, boolean denseContext) {
         if (sample.temperatureC() < 5f || sample.temperatureC() > 20f) return false;
         if (sample.moisture() < 0.82f || sample.precipitationMm() < 620f) return false;
         if (sample.elevationM() > 720f) return false;
@@ -589,54 +652,178 @@ public final class BiomeClassifier {
         return paleNoise > threshold;
     }
 
-    private static boolean isCoastlineCandidate(float[] elev, int H, int W, int r, int c,
-                                                float elevation, float slope) {
+    private static final class MutableClimateSample {
+        private float elevationM;
+        private float temperatureC;
+        private float temperatureSeasonality;
+        private float precipitationMm;
+        private float precipitationCv;
+        private float moisture;
+        private float aridity;
+        private float treeMoisture;
+        private float treeCoverage;
+        private float sparsity;
+        private float slope;
+        private float growingSeasonDays;
+        private boolean ocean;
+        private boolean snowy;
+        private boolean bareSlope;
+        private boolean mountain;
+        private boolean lowland;
 
-        if (elevation < 0f || elevation > 18f || slope > 0.35f) return false;
-
-        int waterCount = 0;
-        int deepWaterCount = 0;
-        int landCount = 0;
-        int higherLandCount = 0;
-        int radius = 5;
-        for (int dr = -radius; dr <= radius; dr++) {
-            int rr = r + dr;
-            if (rr < 0 || rr >= H) continue;
-            for (int dc = -radius; dc <= radius; dc++) {
-                int cc = c + dc;
-                if (cc < 0 || cc >= W) continue;
-                if (dr == 0 && dc == 0) continue;
-                float neighbour = elev[rr * W + cc];
-                if (neighbour < 0f) {
-                    waterCount++;
-                    if (neighbour < -12f) deepWaterCount++;
-                } else {
-                    landCount++;
-                    if (neighbour > 6f) higherLandCount++;
-                }
-            }
+        void set(float elevationM, float temperatureC, float temperatureSeasonality,
+                 float precipitationMm, float precipitationCv, float moisture, float aridity,
+                 float treeMoisture, float treeCoverage, float sparsity, float slope,
+                 float growingSeasonDays, boolean ocean, boolean snowy, boolean bareSlope,
+                 boolean mountain, boolean lowland) {
+            this.elevationM = elevationM;
+            this.temperatureC = temperatureC;
+            this.temperatureSeasonality = temperatureSeasonality;
+            this.precipitationMm = precipitationMm;
+            this.precipitationCv = precipitationCv;
+            this.moisture = moisture;
+            this.aridity = aridity;
+            this.treeMoisture = treeMoisture;
+            this.treeCoverage = treeCoverage;
+            this.sparsity = sparsity;
+            this.slope = slope;
+            this.growingSeasonDays = growingSeasonDays;
+            this.ocean = ocean;
+            this.snowy = snowy;
+            this.bareSlope = bareSlope;
+            this.mountain = mountain;
+            this.lowland = lowland;
         }
 
-        return waterCount >= 8 && landCount >= 8 && higherLandCount >= 3
-                && (deepWaterCount >= 2 || waterCount >= 18);
+        float elevationM() { return elevationM; }
+        float temperatureC() { return temperatureC; }
+        float temperatureSeasonality() { return temperatureSeasonality; }
+        float precipitationMm() { return precipitationMm; }
+        float precipitationCv() { return precipitationCv; }
+        float moisture() { return moisture; }
+        float aridity() { return aridity; }
+        float treeMoisture() { return treeMoisture; }
+        float treeCoverage() { return treeCoverage; }
+        float sparsity() { return sparsity; }
+        float slope() { return slope; }
+        float growingSeasonDays() { return growingSeasonDays; }
+        boolean ocean() { return ocean; }
+        boolean snowy() { return snowy; }
+        boolean bareSlope() { return bareSlope; }
+        boolean mountain() { return mountain; }
+        boolean lowland() { return lowland; }
+    }
+
+    private static final class CoastlineIntegral {
+        private static final int RADIUS = 5;
+
+        private final int height;
+        private final int width;
+        private final int stride;
+        private final int[] water;
+        private final int[] deepWater;
+        private final int[] land;
+        private final int[] higherLand;
+
+        private CoastlineIntegral(int height, int width, int[] water, int[] deepWater,
+                                  int[] land, int[] higherLand) {
+            this.height = height;
+            this.width = width;
+            this.stride = width + 1;
+            this.water = water;
+            this.deepWater = deepWater;
+            this.land = land;
+            this.higherLand = higherLand;
+        }
+
+        static CoastlineIntegral build(float[] elevation, int height, int width) {
+            int stride = width + 1;
+            int size = Math.multiplyExact(height + 1, stride);
+            int[] water = new int[size];
+            int[] deepWater = new int[size];
+            int[] land = new int[size];
+            int[] higherLand = new int[size];
+
+            for (int row = 1; row <= height; row++) {
+                int sourceOffset = (row - 1) * width;
+                int currentOffset = row * stride;
+                int previousOffset = (row - 1) * stride;
+                int waterRow = 0;
+                int deepWaterRow = 0;
+                int landRow = 0;
+                int higherLandRow = 0;
+                for (int col = 1; col <= width; col++) {
+                    float value = elevation[sourceOffset + col - 1];
+                    if (value < 0.0f) {
+                        waterRow++;
+                        if (value < -12.0f) deepWaterRow++;
+                    } else {
+                        landRow++;
+                        if (value > 6.0f) higherLandRow++;
+                    }
+                    int index = currentOffset + col;
+                    int above = previousOffset + col;
+                    water[index] = water[above] + waterRow;
+                    deepWater[index] = deepWater[above] + deepWaterRow;
+                    land[index] = land[above] + landRow;
+                    higherLand[index] = higherLand[above] + higherLandRow;
+                }
+            }
+            return new CoastlineIntegral(height, width, water, deepWater, land, higherLand);
+        }
+
+        boolean isCandidate(int row, int col, float elevation, float slope) {
+            if (elevation < 0.0f || elevation > 18.0f || slope > 0.35f) return false;
+
+            int row0 = Math.max(0, row - RADIUS);
+            int col0 = Math.max(0, col - RADIUS);
+            int row1 = Math.min(height, row + RADIUS + 1);
+            int col1 = Math.min(width, col + RADIUS + 1);
+            int waterCount = sum(water, row0, col0, row1, col1);
+            int deepWaterCount = sum(deepWater, row0, col0, row1, col1);
+            int landCount = sum(land, row0, col0, row1, col1) - 1;
+            int higherLandCount = sum(higherLand, row0, col0, row1, col1)
+                    - (elevation > 6.0f ? 1 : 0);
+            return waterCount >= 8 && landCount >= 8 && higherLandCount >= 3
+                    && (deepWaterCount >= 2 || waterCount >= 18);
+        }
+
+        private int sum(int[] integral, int row0, int col0, int row1, int col1) {
+            int bottomRight = integral[row1 * stride + col1];
+            int topRight = integral[row0 * stride + col1];
+            int bottomLeft = integral[row1 * stride + col0];
+            int topLeft = integral[row0 * stride + col0];
+            return bottomRight - topRight - bottomLeft + topLeft;
+        }
+    }
+
+    private static float slopeRatioAt(float[] elevPadded, int paddedWidth,
+                                      int row, int col, float pixelSizeM) {
+        int top = row * paddedWidth + col;
+        float topLeft = elevPadded[top];
+        float topCenter = elevPadded[top + 1];
+        float topRight = elevPadded[top + 2];
+        int middle = top + paddedWidth;
+        float middleLeft = elevPadded[middle];
+        float middleRight = elevPadded[middle + 2];
+        int bottom = middle + paddedWidth;
+        float bottomLeft = elevPadded[bottom];
+        float bottomCenter = elevPadded[bottom + 1];
+        float bottomRight = elevPadded[bottom + 2];
+        float dx = (-topLeft + topRight - 2.0f * middleLeft + 2.0f * middleRight
+                - bottomLeft + bottomRight) / 8.0f;
+        float dy = (-topLeft - 2.0f * topCenter - topRight + bottomLeft
+                + 2.0f * bottomCenter + bottomRight) / 8.0f;
+        return (float) Math.sqrt(dx * dx + dy * dy) / pixelSizeM;
     }
 
     private static float[] computeSlopeRatio(float[] elevPadded, int H, int W, float pixelSizeM) {
         float[] slope = new float[H * W];
-        int PW = W + 2;
-        float[] sx = {-1,0,1, -2,0,2, -1,0,1};
-        float[] sy = {-1,-2,-1, 0,0,0, 1,2,1};
+        int paddedWidth = W + 2;
         for (int r = 0; r < H; r++) {
+            int rowOffset = r * W;
             for (int c = 0; c < W; c++) {
-                float dx = 0, dy = 0;
-                for (int kr = 0; kr < 3; kr++)
-                    for (int kc = 0; kc < 3; kc++) {
-                        float v = elevPadded[(r + kr) * PW + (c + kc)];
-                        dx += v * sx[kr * 3 + kc];
-                        dy += v * sy[kr * 3 + kc];
-                    }
-                dx /= 8f; dy /= 8f;
-                slope[r * W + c] = (float) Math.sqrt(dx * dx + dy * dy) / pixelSizeM;
+                slope[rowOffset + c] = slopeRatioAt(elevPadded, paddedWidth, r, c, pixelSizeM);
             }
         }
         return slope;

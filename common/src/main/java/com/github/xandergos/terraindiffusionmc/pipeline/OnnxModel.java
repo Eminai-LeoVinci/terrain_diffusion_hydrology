@@ -4,16 +4,15 @@ import ai.onnxruntime.*;
 import ai.onnxruntime.providers.CoreMLFlags;
 import ai.onnxruntime.providers.OrtCUDAProviderOptions;
 import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceStage;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceTelemetry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.InputStream;
 import java.nio.FloatBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -113,7 +112,8 @@ public final class OnnxModel implements AutoCloseable {
             try (OrtSession.SessionOptions optimizationOptions = new OrtSession.SessionOptions()) {
                 optimizationOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.EXTENDED_OPT);
                 optimizationOptions.setOptimizedModelFilePath(temporaryOptimizedModelPath.toAbsolutePath().toString());
-                try (OrtSession ignored = env.createSession(sourceModelPath.toString(), optimizationOptions)) {
+                try (PerformanceTelemetry.Scope ignoredTiming = PerformanceTelemetry.stage(PerformanceStage.SESSION_CREATION);
+                     OrtSession ignored = env.createSession(sourceModelPath.toString(), optimizationOptions)) {
                     // Session creation materializes the optimized model on disk.
                 }
             }
@@ -167,7 +167,9 @@ public final class OnnxModel implements AutoCloseable {
         if ("cpu".equals(TerrainDiffusionConfig.inferenceDevice())) {
             try (OrtSession.SessionOptions sessionOptions = new OrtSession.SessionOptions()) {
                 sessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
-                this.cpuSession = env.createSession(modelPathString, sessionOptions);
+                try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.SESSION_CREATION)) {
+                    this.cpuSession = env.createSession(modelPathString, sessionOptions);
+                }
             }
             this.gpuSession = null;
             setResolvedProviderOnce("CPU");
@@ -175,26 +177,36 @@ public final class OnnxModel implements AutoCloseable {
                     name, modelSizeBytes / 1024, System.currentTimeMillis() - startMillis);
             return;
         }
-        if (!TerrainDiffusionConfig.offloadModels()) {
+        if (keepResidentOnGpu()) {
             try (OrtSession.SessionOptions sessionOptions = new OrtSession.SessionOptions()) {
                 sessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
                 addGpuProvider(sessionOptions);
                 if ("CoreML".equals(resolvedInferenceProvider)) {
-                    throw new OrtException(
-                            "inference.offload_models=false is not supported with CoreML. " +
-                            "Set inference.offload_models=true in terrain-diffusion-mc.properties.");
+                    this.cpuSession = null;
+                    this.gpuSession = null;
+                    LOG.warn("GPU session profile '{}' cannot keep '{}' resident with CoreML; using on-demand loading",
+                            TerrainDiffusionConfig.sessionProfile(), name);
+                    return;
                 }
-                this.gpuSession = env.createSession(modelPathString, sessionOptions);
+                try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.SESSION_CREATION)) {
+                    this.gpuSession = env.createSession(modelPathString, sessionOptions);
+                }
             }
             this.cpuSession = null;
-            LOG.info("ONNX model '{}' loaded on GPU from file ({} KB) in {} ms",
-                    name, modelSizeBytes / 1024, System.currentTimeMillis() - startMillis);
+            LOG.info("ONNX model '{}' kept resident on GPU with profile {} ({} KB) in {} ms",
+                    name, TerrainDiffusionConfig.sessionProfile(), modelSizeBytes / 1024,
+                    System.currentTimeMillis() - startMillis);
             return;
         }
         this.cpuSession = null;
         this.gpuSession = null;
         LOG.info("ONNX model '{}' prepared for on-demand GPU loading from file ({} KB) in {} ms",
                 name, modelSizeBytes / 1024, System.currentTimeMillis() - startMillis);
+    }
+
+
+    private boolean keepResidentOnGpu() {
+        return InferencePolicy.keepResident(TerrainDiffusionConfig.sessionProfile(), name);
     }
 
     private void closeLoadedSessions() {
@@ -221,11 +233,18 @@ public final class OnnxModel implements AutoCloseable {
      * Resolves a deterministic cache file path for an optimized model.
      */
     private Path resolveOptimizedModelPath(Path sourceModelPath) {
-        String sourceModelHashPrefix = sha256Hex(sourceModelPath).substring(0, 16);
-        String runtimeVersionTag = resolveOnnxRuntimeVersionTag();
-        String optimizedFileName = name + "-" + runtimeVersionTag + "-" + sourceModelHashPrefix + ".onnx";
-        return ModelAssetManager.resolveAssetPath(OPTIMIZED_MODELS_DIR_NAME)
-                .resolve(optimizedFileName);
+        String expectedHash = ModelAssetManager.assetSha256(sourceModelPath.getFileName().toString());
+        if (expectedHash == null || expectedHash.length() < 16) {
+            throw new IllegalStateException("No manifest identity for ONNX model: " + sourceModelPath.getFileName());
+        }
+        String runtimeVersionTag = sanitizeFileComponent(resolveOnnxRuntimeVersionTag());
+        String optimizedFileName = name + "-" + runtimeVersionTag + "-" + expectedHash.substring(0, 16) + ".onnx";
+        return ModelAssetManager.resolveAssetPath(OPTIMIZED_MODELS_DIR_NAME).resolve(optimizedFileName);
+    }
+
+    private static String sanitizeFileComponent(String value) {
+        String sanitized = value.replaceAll("[^a-zA-Z0-9._-]", "_");
+        return sanitized.isBlank() ? "unknown" : sanitized;
     }
 
     /**
@@ -235,32 +254,6 @@ public final class OnnxModel implements AutoCloseable {
         Package onnxRuntimePackage = OrtEnvironment.class.getPackage();
         String implementationVersion = onnxRuntimePackage == null ? null : onnxRuntimePackage.getImplementationVersion();
         return implementationVersion == null ? "unknown" : implementationVersion;
-    }
-
-    /**
-     * Computes a lowercase SHA-256 hex string for deterministic cache naming.
-     */
-    private static String sha256Hex(Path inputPath) {
-        try {
-            MessageDigest messageDigest = MessageDigest.getInstance("SHA-256");
-            byte[] buffer = new byte[1024 * 1024];
-            try (InputStream inputStream = Files.newInputStream(inputPath)) {
-                int read;
-                while ((read = inputStream.read(buffer)) != -1) {
-                    messageDigest.update(buffer, 0, read);
-                }
-            }
-            byte[] digestBytes = messageDigest.digest();
-            StringBuilder hexBuilder = new StringBuilder(digestBytes.length * 2);
-            for (byte digestByte : digestBytes) {
-                hexBuilder.append(String.format("%02x", digestByte));
-            }
-            return hexBuilder.toString();
-        } catch (NoSuchAlgorithmException noSuchAlgorithmException) {
-            throw new IllegalStateException("Missing SHA-256 algorithm", noSuchAlgorithmException);
-        } catch (Exception exception) {
-            throw new RuntimeException("Failed to hash ONNX model file: " + inputPath, exception);
-        }
     }
 
     /**
@@ -274,7 +267,10 @@ public final class OnnxModel implements AutoCloseable {
             return runWithSession(cpuSession, inputs);
         }
         if (gpuSession != null) {
-            return runWithSession(gpuSession, inputs);
+            synchronized (GPU_SLOT_LOCK) {
+                releaseOnDemandGpuSlot();
+                return runWithSession(gpuSession, inputs);
+            }
         }
         synchronized (GPU_SLOT_LOCK) {
             claimGpuSlot();
@@ -286,6 +282,7 @@ public final class OnnxModel implements AutoCloseable {
     public float[] runModel(float[] x, long[] xShape,
                             float[] noiseLabels,
                             float[][] condInputs, long[][] condShapes) {
+        PerformanceTelemetry.recordInference(name);
         int nCond = condInputs == null ? 0 : condInputs.length;
         Object[][] inputs = new Object[2 + nCond][3];
         inputs[0] = new Object[]{"x", x, xShape};
@@ -293,6 +290,17 @@ public final class OnnxModel implements AutoCloseable {
         for (int i = 0; i < nCond; i++)
             inputs[2 + i] = new Object[]{"cond_" + i, condInputs[i], condShapes[i]};
         return run(inputs);
+    }
+
+
+    /** Releases an offloaded model before a resident session runs. Must hold GPU_SLOT_LOCK. */
+    private static void releaseOnDemandGpuSlot() {
+        if (activeGpuSession == null) return;
+        LOG.debug("Evicting on-demand GPU model '{}' before resident inference",
+                gpuSlotHolder != null ? gpuSlotHolder.name : "?");
+        closeSessionQuietly(activeGpuSession);
+        activeGpuSession = null;
+        gpuSlotHolder = null;
     }
 
     /**
@@ -314,8 +322,11 @@ public final class OnnxModel implements AutoCloseable {
         try (OrtSession.SessionOptions opts = new OrtSession.SessionOptions()) {
             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
             addGpuProvider(opts);
-            activeGpuSession = env.createSession(sessionModelPath.toAbsolutePath().toString(), opts);
+            try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.SESSION_CREATION)) {
+                activeGpuSession = env.createSession(sessionModelPath.toAbsolutePath().toString(), opts);
+            }
             gpuSlotHolder = this;
+            PerformanceTelemetry.recordSessionSwitch(name);
             LOG.debug("GPU session ready for '{}' from file ({} KB)", name, sessionModelSizeBytes / 1024);
         } catch (OrtException e) {
             throw new RuntimeException("Failed to create GPU session for: " + name, e);

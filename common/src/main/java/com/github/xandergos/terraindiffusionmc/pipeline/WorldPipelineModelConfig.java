@@ -17,79 +17,94 @@ import java.nio.file.Path;
 public final class WorldPipelineModelConfig {
     private static final String CONFIG_FILE_NAME = "world_pipeline_config.json";
     private static final Gson GSON = new Gson();
-    private static final ConfigJson CONFIG = loadConfig();
+    private static volatile ConfigJson config;
 
     private WorldPipelineModelConfig() {
     }
 
     /** Native meters-per-pixel resolution used by the model outputs. */
     public static float nativeResolution() {
-        return CONFIG.nativeResolution;
+        return config().nativeResolution;
     }
 
     /** Latent compression factor between native and latent grids. */
     public static int latentCompression() {
-        return CONFIG.latentCompression;
+        return config().latentCompression;
     }
 
     /** Coarse output denormalization means (6 channels). */
     public static float[] coarseMeans() {
-        return CONFIG.coarseMeans.clone();
+        return config().coarseMeans.clone();
     }
 
     /** Coarse output denormalization stds (6 channels). */
     public static float[] coarseStds() {
-        return CONFIG.coarseStds.clone();
+        return config().coarseStds.clone();
     }
 
     /** Per-conditioning-channel SNR values (5 channels). */
     public static float[] conditioningSnr() {
-        return CONFIG.condSnr.clone();
+        return config().condSnr.clone();
     }
 
     /** Synthetic map frequency multipliers (5 channels). */
     public static float[] frequencyMultipliers() {
-        return CONFIG.frequencyMult.clone();
+        return config().frequencyMult.clone();
     }
 
     /** Residual output mean used at decode time. */
     public static float residualMean() {
-        return CONFIG.residualMean;
+        return config().residualMean;
     }
 
     /** Residual output std used at decode time. */
     public static float residualStd() {
-        return CONFIG.residualStd;
+        return config().residualStd;
     }
 
     /** Coarse pooling factor in the source Python pipeline config. */
     public static int coarsePooling() {
-        return CONFIG.coarsePooling;
+        return config().coarsePooling;
     }
 
     /** Coarse elevation pooling mode metadata from pipeline config. */
     public static String elevCoarsePoolMode() {
-        return CONFIG.elevCoarsePoolMode;
+        return config().elevCoarsePoolMode;
     }
 
     /** Coarse p5 pooling mode metadata from pipeline config. */
     public static String p5CoarsePoolMode() {
-        return CONFIG.p5CoarsePoolMode;
+        return config().p5CoarsePoolMode;
     }
 
     /** Histogram raw metadata from pipeline config; may be null. */
     public static float[] histogramRaw() {
-        return CONFIG.histogramRaw == null ? null : CONFIG.histogramRaw.clone();
+        ConfigJson loaded = config();
+        return loaded.histogramRaw == null ? null : loaded.histogramRaw.clone();
     }
 
     /** Synthetic-map drop-water percentage metadata from pipeline config. */
     public static float dropWaterPercent() {
-        return CONFIG.dropWaterPercent;
+        return config().dropWaterPercent;
+    }
+
+
+    private static ConfigJson config() {
+        ConfigJson loaded = config;
+        if (loaded != null) return loaded;
+        synchronized (WorldPipelineModelConfig.class) {
+            loaded = config;
+            if (loaded == null) {
+                ModelAssetManager.ensureAssetsReady();
+                loaded = loadConfig();
+                config = loaded;
+            }
+            return loaded;
+        }
     }
 
     private static ConfigJson loadConfig() {
         try {
-            ModelAssetManager.ensureAssetsReady();
             Path configPath = ModelAssetManager.resolveAssetPath(CONFIG_FILE_NAME);
             try (Reader configReader = Files.newBufferedReader(configPath, StandardCharsets.UTF_8)) {
                 ConfigJson config = GSON.fromJson(configReader, ConfigJson.class);

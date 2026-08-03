@@ -94,9 +94,9 @@ ext.terrainDiffusionAddCommonOverlay = { Object sourceDirectorySet, String sourc
 }
 
 ext.terrainDiffusionAddVersionOnlyCommonResources = { Object sourceDirectorySet, String sourceBucket ->
-    File noSharedResourcesDir = new File(terrainDiffusionCommonProjectDir(), "__no_shared_common_resources__/${sourceBucket}/resources")
+    File sharedResourcesDir = new File(terrainDiffusionSharedCommonDir(), "src/${sourceBucket}/resources")
     File versionResourcesDir = new File(terrainDiffusionCommonProjectDir(), "src/${sourceBucket}/resources")
-    terrainDiffusionAddOverlaySourceDir(sourceDirectorySet, 'version_common_resources', noSharedResourcesDir, versionResourcesDir, sourceBucket, 'resources')
+    terrainDiffusionAddOverlaySourceDir(sourceDirectorySet, 'version_common_resources', sharedResourcesDir, versionResourcesDir, sourceBucket, 'resources')
 }
 
 ext.terrainDiffusionSharedLoaderDir = { String loaderName ->
@@ -263,4 +263,15 @@ tasks.matching { Task task ->
     task.name == 'sourcesJar' || task.name == 'javadocJar' || task.name == 'remapSourcesJar'
 }.configureEach { Task task ->
     task.enabled = false
+}
+
+if (project.name == 'common') {
+    tasks.register('pipelineTest', JavaExec) {
+        group = 'verification'
+        description = 'Runs the manual pipeline and VRAM probe from the test source set.'
+        dependsOn tasks.named('testClasses')
+        classpath = sourceSets.test.runtimeClasspath
+        mainClass = 'com.github.xandergos.terraindiffusionmc.pipeline.PipelineTest'
+        jvmArgs '-Xmx8g'
+    }
 }

@@ -3,7 +3,7 @@ package com.github.xandergos.terraindiffusionmc.hydrology;
 import com.github.xandergos.terraindiffusionmc.biome.TerrainBiomeCatalog;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider.HeightmapData;
-import com.github.xandergos.terraindiffusionmc.world.HeightConverter;
+import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
@@ -28,25 +28,27 @@ public final class FluvialWaterIntegrator {
     /** Weak projected fringes shape the bank but must not force a full block of water. */
     private static final int MIN_FORCED_WATER_FIELD = 14;
     private static final int LAKE_SURFACE_LOWERING_BLOCKS = 0;
+    private static final int TILE_SIZE = TerrainDiffusionConfig.tileSize();
+    private static final int TILE_SHIFT = TerrainDiffusionConfig.tileShift();
 
     private FluvialWaterIntegrator() {
     }
 
     /** Resolve the first block above the generated river/lake bed for one column. */
     public static int terrainSurfaceY(HeightmapData data, int localZ, int localX) {
-        short bedMetres = data.heightmap[localZ][localX];
-        int terrainY = HeightConverter.convertToMinecraftHeight(bedMetres);
+        short bedMetres = data.heightMetresAt(localZ, localX);
+        int terrainY = data.terrainYAt(localZ, localX);
 
         if (!hasFluvialWater(data, localZ, localX)) {
             return terrainY;
         }
 
-        short waterMetres = data.riverWaterSurface[localZ][localX];
+        short waterMetres = data.waterSurfaceMetresAt(localZ, localX);
         if (waterMetres < bedMetres) {
             return terrainY;
         }
 
-        int waterY = projectedWaterY(data, localZ, localX, waterMetres);
+        int waterY = projectedWaterY(data, localZ, localX);
         if (waterY > terrainY || waterField(data, localZ, localX) < MIN_FORCED_WATER_FIELD) {
             return terrainY;
         }
@@ -58,13 +60,13 @@ public final class FluvialWaterIntegrator {
         if (!hasFluvialWater(data, localZ, localX)) {
             return Integer.MIN_VALUE;
         }
-        short bedMetres = data.heightmap[localZ][localX];
-        short waterMetres = data.riverWaterSurface[localZ][localX];
+        short bedMetres = data.heightMetresAt(localZ, localX);
+        short waterMetres = data.waterSurfaceMetresAt(localZ, localX);
         if (waterMetres < bedMetres) {
             return Integer.MIN_VALUE;
         }
-        int terrainY = HeightConverter.convertToMinecraftHeight(bedMetres);
-        int waterY = projectedWaterY(data, localZ, localX, waterMetres);
+        int terrainY = data.terrainYAt(localZ, localX);
+        int waterY = projectedWaterY(data, localZ, localX);
         if (waterY <= terrainY && waterField(data, localZ, localX) < MIN_FORCED_WATER_FIELD) {
             return Integer.MIN_VALUE;
         }
@@ -108,17 +110,15 @@ public final class FluvialWaterIntegrator {
             int maxBuildYExclusive,
             BlockStateSetter blockStateSetter
     ) {
-        int tileSize = com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig.tileSize();
-        int tileShift = Integer.numberOfTrailingZeros(tileSize);
         int chunkMinX = chunk.getPos().getMinBlockX();
         int chunkMinZ = chunk.getPos().getMinBlockZ();
 
-        int tileX = chunkMinX >> tileShift;
-        int tileZ = chunkMinZ >> tileShift;
-        int blockStartX = tileX << tileShift;
-        int blockStartZ = tileZ << tileShift;
-        int blockEndX = blockStartX + tileSize;
-        int blockEndZ = blockStartZ + tileSize;
+        int tileX = chunkMinX >> TILE_SHIFT;
+        int tileZ = chunkMinZ >> TILE_SHIFT;
+        int blockStartX = tileX << TILE_SHIFT;
+        int blockStartZ = tileZ << TILE_SHIFT;
+        int blockEndX = blockStartX + TILE_SIZE;
+        int blockEndZ = blockStartZ + TILE_SIZE;
 
         HeightmapData data = LocalTerrainProvider.getInstance()
                 .fetchHeightmap(blockStartZ, blockStartX, blockEndZ, blockEndX);
@@ -198,7 +198,7 @@ public final class FluvialWaterIntegrator {
 
     private static short biomeIndex(HeightmapData data, int localZ, int localX) {
         if (data.biomeIndexes == null) return TerrainBiomeCatalog.RIVER;
-        return data.biomeIndexes[localZ][localX];
+        return data.biomeIndexAt(localZ, localX);
     }
 
     private static BlockState riverbedState(int worldX, int worldZ, short biomeIndex, boolean lake) {
@@ -279,26 +279,24 @@ public final class FluvialWaterIntegrator {
 
     private static boolean hasFluvialWater(HeightmapData data, int localZ, int localX) {
         if (data.riverWaterSurface == null) return false;
-        if (data.riverWaterSurface[localZ][localX] == HeightmapData.NO_FLUVIAL_WATER) return false;
-        return data.riverWater == null || data.riverWater[localZ][localX] > 0;
+        if (data.waterSurfaceMetresAt(localZ, localX) == HeightmapData.NO_FLUVIAL_WATER) return false;
+        return data.riverWater == null || data.waterFieldAt(localZ, localX) > 0;
     }
 
     private static int waterField(HeightmapData data, int localZ, int localX) {
         if (data.riverWater == null) return 127;
-        return data.riverWater[localZ][localX] & 0x7F;
+        return data.waterFieldAt(localZ, localX) & 0x7F;
     }
 
-    private static int projectedWaterY(HeightmapData data, int localZ, int localX, short waterMetres) {
-        int waterY = HeightConverter.convertToMinecraftHeight(waterMetres);
-        if (isLake(data, localZ, localX)) {
-            waterY -= LAKE_SURFACE_LOWERING_BLOCKS;
-        }
+    private static int projectedWaterY(HeightmapData data, int localZ, int localX) {
+        int waterY = data.waterYAt(localZ, localX);
+        if (isLake(data, localZ, localX)) waterY -= LAKE_SURFACE_LOWERING_BLOCKS;
         return waterY;
     }
 
     private static boolean isLake(HeightmapData data, int localZ, int localX) {
         return data.riverWater != null
-                && (data.riverWater[localZ][localX] & 0x80) != 0;
+                && (data.waterFieldAt(localZ, localX) & 0x80) != 0;
     }
 
     private static boolean isShoreline(HeightmapData data, int localZ, int localX) {

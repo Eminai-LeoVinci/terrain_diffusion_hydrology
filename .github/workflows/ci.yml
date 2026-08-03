@@ -1,0 +1,52 @@
+name: Build and generation checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Minecraft ${{ matrix.minecraft }} / ${{ matrix.loader }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - minecraft: 1.20.1
+            loader: fabric
+            java: 17
+          - minecraft: 1.20.1
+            loader: forge
+            java: 17
+          - minecraft: 1.21.1
+            loader: fabric
+            java: 21
+          - minecraft: 1.21.1
+            loader: neoforge
+            java: 21
+          - minecraft: 1.21.11
+            loader: fabric
+            java: 21
+          - minecraft: 1.21.11
+            loader: neoforge
+            java: 21
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: gradle
+
+      - name: Verify generation and compile loader
+        run: >-
+          bash ./gradlew
+          -p versions/${{ matrix.minecraft }}
+          :common:verifyGenerationCore
+          :${{ matrix.loader }}:compileJava
+          --no-daemon

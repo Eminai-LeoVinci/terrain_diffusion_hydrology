@@ -5,6 +5,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.worldselection.CreateWorldScreen;
 import net.minecraft.client.gui.screens.worldselection.WorldCreationUiState;
+import net.minecraft.network.chat.Component;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.ResourceKey;
@@ -29,12 +30,16 @@ public abstract class CreateWorldScreenWorldTabMixin {
     @Unique
     private CreateWorldScreen terrainDiffusionMc$createWorldScreen;
 
+    @Unique
+    private Component terrainDiffusionMc$defaultCustomizeLabel;
+
     private static final ResourceKey<WorldPreset> TERRAIN_DIFFUSION_PRESET_KEY =
             ResourceKey.create(Registries.WORLD_PRESET, ResourceLocation.fromNamespaceAndPath("terrain-diffusion-mc", "terrain_diffusion"));
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void terrainDiffusionMc$captureCreateWorldScreen(CreateWorldScreen createWorldScreen, CallbackInfo callbackInfo) {
         this.terrainDiffusionMc$createWorldScreen = createWorldScreen;
+        this.terrainDiffusionMc$defaultCustomizeLabel = this.customizeTypeButton.getMessage();
         createWorldScreen.getUiState().addListener(state -> terrainDiffusionMc$refreshCustomizeButton());
         terrainDiffusionMc$refreshCustomizeButton();
     }
@@ -43,6 +48,10 @@ public abstract class CreateWorldScreenWorldTabMixin {
     private void terrainDiffusionMc$refreshCustomizeButton() {
         if (isTerrainDiffusionWorldTypeSelected()) {
             this.customizeTypeButton.active = true;
+            this.customizeTypeButton.setMessage(Component.translatable(
+                    "terrain-diffusion-mc.world_settings.open_button"));
+        } else if (this.terrainDiffusionMc$defaultCustomizeLabel != null) {
+            this.customizeTypeButton.setMessage(this.terrainDiffusionMc$defaultCustomizeLabel);
         }
     }
 

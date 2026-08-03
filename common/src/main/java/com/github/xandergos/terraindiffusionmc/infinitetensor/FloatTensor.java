@@ -50,30 +50,100 @@ public class FloatTensor {
      * The region sizes must match in every dimension.
      */
     public void addFrom(FloatTensor src, int[][] dstRegion, int[][] srcRegion) {
-        int n = shape.length;
-        int[] count = new int[n];
+        int dimensions = shape.length;
+        if (src.shape.length != dimensions
+                || dstRegion.length != dimensions
+                || srcRegion.length != dimensions) {
+            throw new IllegalArgumentException("Tensor region dimensionality mismatch");
+        }
+
+        int[] count = new int[dimensions];
         int total = 1;
-        for (int d = 0; d < n; d++) {
-            count[d] = dstRegion[d][1] - dstRegion[d][0];
-            total *= count[d];
+        for (int dimension = 0; dimension < dimensions; dimension++) {
+            int destinationCount = dstRegion[dimension][1] - dstRegion[dimension][0];
+            int sourceCount = srcRegion[dimension][1] - srcRegion[dimension][0];
+            if (destinationCount != sourceCount || destinationCount < 0) {
+                throw new IllegalArgumentException("Tensor region sizes do not match");
+            }
+            count[dimension] = destinationCount;
+            total = Math.multiplyExact(total, destinationCount);
         }
         if (total == 0) return;
 
-        // Compute strides for iterating over the count-shaped region
-        int[] iterStrides = new int[n];
-        iterStrides[n - 1] = 1;
-        for (int d = n - 2; d >= 0; d--) {
-            iterStrides[d] = iterStrides[d + 1] * count[d + 1];
+        if (dimensions == 3) {
+            addFrom3d(src, dstRegion, srcRegion, count);
+            return;
+        }
+        if (dimensions == 2) {
+            addFrom2d(src, dstRegion, srcRegion, count);
+            return;
+        }
+        if (dimensions == 1) {
+            int destinationOffset = dstRegion[0][0];
+            int sourceOffset = srcRegion[0][0];
+            for (int index = 0; index < count[0]; index++) {
+                data[destinationOffset + index] += src.data[sourceOffset + index];
+            }
+            return;
+        }
+
+        int[] iterStrides = new int[dimensions];
+        iterStrides[dimensions - 1] = 1;
+        for (int dimension = dimensions - 2; dimension >= 0; dimension--) {
+            iterStrides[dimension] = iterStrides[dimension + 1] * count[dimension + 1];
         }
 
         for (int flat = 0; flat < total; flat++) {
-            int dstFlat = 0, srcFlat = 0;
-            for (int d = 0; d < n; d++) {
-                int idx = (flat / iterStrides[d]) % count[d];
-                dstFlat += (dstRegion[d][0] + idx) * strides[d];
-                srcFlat += (srcRegion[d][0] + idx) * src.strides[d];
+            int destinationFlat = 0;
+            int sourceFlat = 0;
+            for (int dimension = 0; dimension < dimensions; dimension++) {
+                int coordinate = (flat / iterStrides[dimension]) % count[dimension];
+                destinationFlat += (dstRegion[dimension][0] + coordinate) * strides[dimension];
+                sourceFlat += (srcRegion[dimension][0] + coordinate) * src.strides[dimension];
             }
-            data[dstFlat] += src.data[srcFlat];
+            data[destinationFlat] += src.data[sourceFlat];
+        }
+    }
+
+    private void addFrom3d(FloatTensor src, int[][] dstRegion, int[][] srcRegion, int[] count) {
+        int channels = count[0];
+        int rows = count[1];
+        int columns = count[2];
+        int destinationChannelStride = strides[0];
+        int destinationRowStride = strides[1];
+        int sourceChannelStride = src.strides[0];
+        int sourceRowStride = src.strides[1];
+        int destinationBase = dstRegion[0][0] * destinationChannelStride
+                + dstRegion[1][0] * destinationRowStride + dstRegion[2][0];
+        int sourceBase = srcRegion[0][0] * sourceChannelStride
+                + srcRegion[1][0] * sourceRowStride + srcRegion[2][0];
+
+        for (int channel = 0; channel < channels; channel++) {
+            int destinationChannel = destinationBase + channel * destinationChannelStride;
+            int sourceChannel = sourceBase + channel * sourceChannelStride;
+            for (int row = 0; row < rows; row++) {
+                int destinationOffset = destinationChannel + row * destinationRowStride;
+                int sourceOffset = sourceChannel + row * sourceRowStride;
+                int end = destinationOffset + columns;
+                while (destinationOffset < end) {
+                    data[destinationOffset++] += src.data[sourceOffset++];
+                }
+            }
+        }
+    }
+
+    private void addFrom2d(FloatTensor src, int[][] dstRegion, int[][] srcRegion, int[] count) {
+        int rows = count[0];
+        int columns = count[1];
+        int destinationBase = dstRegion[0][0] * strides[0] + dstRegion[1][0];
+        int sourceBase = srcRegion[0][0] * src.strides[0] + srcRegion[1][0];
+        for (int row = 0; row < rows; row++) {
+            int destinationOffset = destinationBase + row * strides[0];
+            int sourceOffset = sourceBase + row * src.strides[0];
+            int end = destinationOffset + columns;
+            while (destinationOffset < end) {
+                data[destinationOffset++] += src.data[sourceOffset++];
+            }
         }
     }
 

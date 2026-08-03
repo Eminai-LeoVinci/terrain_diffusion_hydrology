@@ -25,9 +25,8 @@ import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.biome.Climate;
 
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.Map;
+import java.util.Arrays;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
@@ -39,7 +38,8 @@ public class TerrainDiffusionBiomeSource extends BiomeSource {
             ).apply(instance, instance.stable(TerrainDiffusionBiomeSource::new)));
 
     private final HolderGetter<Biome> biomeLookup;
-    private Map<Short, Holder<Biome>> biomeIndexMap = null;
+    private final ThreadLocal<TileContext> lastTile = ThreadLocal.withInitial(TileContext::new);
+    private volatile Holder<Biome>[] biomeIndexMap;
 
     public TerrainDiffusionBiomeSource(HolderGetter<Biome> biomeLookup) {
         this.biomeLookup = biomeLookup;
@@ -50,14 +50,20 @@ public class TerrainDiffusionBiomeSource extends BiomeSource {
         return CODEC.codec();
     }
 
+    @SuppressWarnings("unchecked")
     private void requireBiomeIndexMap() {
         if (biomeIndexMap != null) return;
-
-        Map<Short, Holder<Biome>> resolved = new LinkedHashMap<>();
-        for (TerrainBiomeProfile profile : TerrainBiomeCatalog.all()) {
-            resolved.put(profile.index(), resolveBiome(profile));
+        synchronized (this) {
+            if (biomeIndexMap != null) return;
+            int maximumIndex = TerrainBiomeCatalog.all().stream()
+                    .mapToInt(profile -> profile.index() & 0xFFFF)
+                    .max().orElse(TerrainBiomeCatalog.PLAINS);
+            Holder<Biome>[] resolved = (Holder<Biome>[]) new Holder<?>[maximumIndex + 1];
+            for (TerrainBiomeProfile profile : TerrainBiomeCatalog.all()) {
+                resolved[profile.index() & 0xFFFF] = resolveBiome(profile);
+            }
+            biomeIndexMap = resolved;
         }
-        biomeIndexMap = Collections.unmodifiableMap(resolved);
     }
 
     private Holder<Biome> resolveBiome(TerrainBiomeProfile profile) {
@@ -85,38 +91,70 @@ public class TerrainDiffusionBiomeSource extends BiomeSource {
     @Override
     protected Stream<Holder<Biome>> collectPossibleBiomes() {
         requireBiomeIndexMap();
-        return biomeIndexMap.values().stream().distinct();
+        return Arrays.stream(biomeIndexMap).filter(Objects::nonNull).distinct();
     }
 
     @Override
     public Holder<Biome> getNoiseBiome(int x, int y, int z, Climate.Sampler noise) {
         requireBiomeIndexMap();
-        Holder<Biome> defaultEntry = biomeIndexMap.get(TerrainBiomeCatalog.PLAINS);
+        Holder<Biome>[] lookup = biomeIndexMap;
+        Holder<Biome> defaultEntry = lookup[TerrainBiomeCatalog.PLAINS & 0xFFFF];
 
-        // x, y, z are in quart coordinates (block / 4)
         int blockX = QuartPos.toBlock(x);
         int blockZ = QuartPos.toBlock(z);
-
-        int tileSize = TerrainDiffusionConfig.tileSize();
-        int tileShift = Integer.numberOfTrailingZeros(tileSize);
-
-        int tileX = blockX >> tileShift;
-        int tileZ = blockZ >> tileShift;
-
-        int blockStartX = tileX << tileShift;
-        int blockStartZ = tileZ << tileShift;
-        int blockEndX = blockStartX + tileSize;
-        int blockEndZ = blockStartZ + tileSize;
-
-        HeightmapData data = LocalTerrainProvider.getInstance().fetchHeightmap(blockStartZ, blockStartX, blockEndZ, blockEndX);
+        TileContext tile = lastTile.get();
+        tile.update(blockX, blockZ);
+        HeightmapData data = tile.data;
         if (data != null && data.biomeIndexes != null) {
-            int localX = Math.max(0, Math.min(data.width  - 1, blockX - blockStartX));
-            int localZ = Math.max(0, Math.min(data.height - 1, blockZ - blockStartZ));
-            Holder<Biome> entry = biomeIndexMap.get(data.biomeIndexes[localZ][localX]);
-            if (entry != null) return entry;
+            int localX = clamp(blockX - tile.blockStartX, data.width);
+            int localZ = clamp(blockZ - tile.blockStartZ, data.height);
+            int biomeIndex = data.biomeIndexAt(localZ, localX) & 0xFFFF;
+            if (biomeIndex < lookup.length) {
+                Holder<Biome> entry = lookup[biomeIndex];
+                if (entry != null) return entry;
+            }
         }
-
         return defaultEntry;
+    }
+
+    private static int clamp(int coordinate, int size) {
+        if (coordinate < 0) return 0;
+        if (coordinate >= size) return size - 1;
+        return coordinate;
+    }
+
+    private static final class TileContext {
+        int blockStartX;
+        int blockStartZ;
+        int blockEndX;
+        int blockEndZ;
+        int tileSize;
+        int tileShift;
+        long cacheEpoch = Long.MIN_VALUE;
+        boolean initialized;
+        HeightmapData data;
+
+        void update(int blockX, int blockZ) {
+            long currentEpoch = LocalTerrainProvider.cacheEpoch();
+            int configuredTileSize = TerrainDiffusionConfig.tileSize();
+            int configuredTileShift = TerrainDiffusionConfig.tileShift();
+            if (!initialized || cacheEpoch != currentEpoch || tileSize != configuredTileSize
+                    || blockX < blockStartX || blockX >= blockEndX
+                    || blockZ < blockStartZ || blockZ >= blockEndZ) {
+                tileSize = configuredTileSize;
+                tileShift = configuredTileShift;
+                int tileX = blockX >> tileShift;
+                int tileZ = blockZ >> tileShift;
+                blockStartX = tileX << tileShift;
+                blockStartZ = tileZ << tileShift;
+                blockEndX = blockStartX + tileSize;
+                blockEndZ = blockStartZ + tileSize;
+                data = LocalTerrainProvider.getInstance().fetchHeightmap(
+                        blockStartZ, blockStartX, blockEndZ, blockEndX);
+                cacheEpoch = currentEpoch;
+                initialized = true;
+            }
+        }
     }
 
     @Override

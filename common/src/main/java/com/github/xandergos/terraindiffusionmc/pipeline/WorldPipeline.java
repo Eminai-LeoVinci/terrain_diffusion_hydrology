@@ -2,12 +2,15 @@ package com.github.xandergos.terraindiffusionmc.pipeline;
 
 import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
 import com.github.xandergos.terraindiffusionmc.infinitetensor.*;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceStage;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceTelemetry;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.stream.Collectors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Java port of terrain_diffusion/inference/world_pipeline.py WorldPipeline.
@@ -71,6 +74,8 @@ public final class WorldPipeline implements AutoCloseable {
     private final boolean ownModels;
     private volatile SyntheticMapFactory syntheticMapFactory;
     private volatile long seed;
+    private final AtomicBoolean decoderBatchFallbackLogged = new AtomicBoolean();
+    private volatile boolean decoderBatchingAvailable = true;
 
     private final MemoryTileStore tileStore;
     private final long cacheLimitBytes = TerrainDiffusionConfig.pipelineTensorCacheMaxBytes();
@@ -134,6 +139,7 @@ public final class WorldPipeline implements AutoCloseable {
     }
 
     private FloatTensor coarseTile(int[] wi, float[] ww) {
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.COARSE)) {
         int S = COARSE_TILE_SIZE, ST = COARSE_TILE_STRIDE;
         int i = wi[1], j = wi[2];
         int i1 = i * ST, j1 = j * ST;
@@ -160,7 +166,7 @@ public final class WorldPipeline implements AutoCloseable {
         }
 
         // Conditioning noise: Gaussian noise (5, S, S)
-        float[] condNoise = flatten3D(GaussianNoisePatch.generate(seed, i1, j1, S, S, 5, S, S));
+        float[] condNoise = GaussianNoisePatch.generateFlat(seed, i1, j1, S, S, 5, S, S);
 
         // cond_img_mixed = cos(t_cond) * normalized + sin(t_cond) * noise
         float[] condMixed = new float[5 * S * S];
@@ -175,7 +181,7 @@ public final class WorldPipeline implements AutoCloseable {
 
         // Initial sample: (6, S, S) noise * sigma_max
         EDMScheduler sched = new EDMScheduler(20);
-        float[] sample = flatten3D(GaussianNoisePatch.generate(seed + 1, i1, j1, S, S, 6, S, S));
+        float[] sample = GaussianNoisePatch.generateFlat(seed + 1, i1, j1, S, S, 6, S, S);
         for (int k = 0; k < sample.length; k++) sample[k] *= sched.sigmas[0];
 
         // 20-step DPM-Solver++
@@ -183,7 +189,6 @@ public final class WorldPipeline implements AutoCloseable {
         long[][] condShapes  = new long[5][1];
         for (int ci = 0; ci < 5; ci++) { condInputs[ci] = new float[]{COND_VALS[ci]}; condShapes[ci] = new long[]{1}; }
 
-        LOG.debug("Coarse model called for chunk ({}, {}) tile pixels [{}, {}]-[{}, {}] (20 steps)", i, j, i1, j1, i1 + S, j1 + S);
         for (int step = 0; step < 20; step++) {
             float sigma  = sched.sigmas[step];
             float cnoise = EDMScheduler.trigflowPreconditionNoise(sigma);
@@ -215,6 +220,7 @@ public final class WorldPipeline implements AutoCloseable {
                 result.data[ch * S * S + px] = out[ch * S * S + px] * ww[px];
         System.arraycopy(ww, 0, result.data, 6 * S * S, S * S);
         return result;
+        }
     }
 
     // =========================================================================
@@ -245,6 +251,7 @@ public final class WorldPipeline implements AutoCloseable {
     private List<FloatTensor> latentBatch(List<int[]> wis, List<FloatTensor> prevSamples,
                                            List<FloatTensor> coarseSlices, float t,
                                            int seedOffset, float[] ww) {
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.BASE)) {
         int S = LATENT_TILE_SIZE, ST = LATENT_TILE_STRIDE;
         int batch = wis.size();
         float cosT = (float) Math.cos(t), sinT = (float) Math.sin(t);
@@ -275,7 +282,7 @@ public final class WorldPipeline implements AutoCloseable {
             }
 
             // z = noise * sigma_data; x_t = cos(t)*sample + sin(t)*z
-            float[] noise = flatten3D(GaussianNoisePatch.generate(seed + seedOffset, i1, j1, S, S, 5, S, S));
+            float[] noise = GaussianNoisePatch.generateFlat(seed + seedOffset, i1, j1, S, S, 5, S, S);
             float[] xT = new float[5 * S * S];
             for (int k = 0; k < 5 * S * S; k++) {
                 float z = noise[k] * SIGMA_DATA;
@@ -287,9 +294,6 @@ public final class WorldPipeline implements AutoCloseable {
             for (int k = 0; k < 5 * S * S; k++)
                 modelInBatch[b * 5 * S * S + k] = xT[k] / SIGMA_DATA;
         }
-
-        String chunkList = wis.stream().map(w -> "(" + w[1] + "," + w[2] + ")").collect(Collectors.joining(", "));
-        LOG.debug("Base model called for {} chunks: {}", batch, chunkList);
 
         float[] noiseLabels = new float[batch];
         for (int b = 0; b < batch; b++) noiseLabels[b] = t;
@@ -316,6 +320,7 @@ public final class WorldPipeline implements AutoCloseable {
             results.add(out);
         }
         return results;
+        }
     }
 
     /** Build 58-dim conditioning vector from a (7,4,4) coarse tile slice. */
@@ -376,56 +381,141 @@ public final class WorldPipeline implements AutoCloseable {
 
     private InfiniteTensor buildDecoderStage() {
         int S = DECODER_TILE_SIZE, ST = DECODER_TILE_STRIDE, lc = LATENT_COMPRESSION;
-        TensorWindow outWin  = new TensorWindow(new int[]{2, S, S},  new int[]{2, ST, ST});
-        TensorWindow inpWin  = new TensorWindow(new int[]{6, S/lc, S/lc}, new int[]{6, ST/lc, ST/lc});
+        TensorWindow outWin = new TensorWindow(new int[]{2, S, S}, new int[]{2, ST, ST});
+        TensorWindow inpWin = new TensorWindow(new int[]{6, S / lc, S / lc}, new int[]{6, ST / lc, ST / lc});
         float[] ww = linearWeightWindow(S);
         float t = (float) Math.atan(EDMScheduler.SIGMA_MAX / SIGMA_DATA);
+        int batchSize = InferencePolicy.decoderBatchSize();
+        LOG.info("Decoder inference batch size: {}", batchSize);
 
-        return tileStore.getOrCreate("init_residual_map", new Integer[]{2, null, null},
-                (wi, args) -> decoderTile(wi, args.get(0), t, ww),
-                outWin, new InfiniteTensor[]{latents}, new TensorWindow[]{inpWin}, cacheLimitBytes);
+        return tileStore.getOrCreateBatched(
+                "init_residual_map", new Integer[]{2, null, null},
+                (wis, args) -> decoderBatch(wis, args.get(0), t, ww),
+                outWin, new InfiniteTensor[]{latents}, new TensorWindow[]{inpWin},
+                cacheLimitBytes, batchSize);
     }
 
-    private FloatTensor decoderTile(int[] wi, FloatTensor latentSlice, float t, float[] ww) {
-        int S = DECODER_TILE_SIZE, ST = DECODER_TILE_STRIDE, lc = LATENT_COMPRESSION;
-        int Slc = S / lc;
-        int i1 = wi[1] * ST, j1 = wi[2] * ST;
-        float cosT = (float) Math.cos(t), sinT = (float) Math.sin(t);
-
-        // Unnormalize latents channels 0..3 (4 channels)
-        float[] latFlat = new float[4 * Slc * Slc];
-        for (int ch = 0; ch < 4; ch++)
-            for (int px = 0; px < Slc * Slc; px++) {
-                float w = latentSlice.data[5 * Slc * Slc + px];
-                latFlat[ch * Slc * Slc + px] = (w > 1e-6f) ? latentSlice.data[ch * Slc * Slc + px] / w : 0f;
+    private List<FloatTensor> decoderBatch(
+            List<int[]> windowIndices, List<FloatTensor> latentSlices, float t, float[] ww) {
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.DECODER)) {
+            int batch = windowIndices.size();
+            if (batch <= 1 || !decoderBatchingAvailable) {
+                return decoderIndividually(windowIndices, latentSlices, t, ww);
             }
 
-        // Nearest-neighbor upsample (4, Slc, Slc) → (4, S, S)
-        float[] upsampled = nearestUpsample(latFlat, 4, Slc, Slc, S, S);
-
-        // One flow-matching step (sample starts at zero)
-        float[] noise = flatten3D(GaussianNoisePatch.generate(seed + 5819, i1, j1, S, S, 1, S, S));
-        float[] xT = new float[S * S];
-        for (int k = 0; k < S * S; k++) xT[k] = sinT * noise[k] * SIGMA_DATA;  // sample=0
-
-        // model_in = concat([xT/sigma_data (1,S,S), upsampled (4,S,S)]) → (5,S,S)
-        float[] modelIn = new float[5 * S * S];
-        for (int k = 0; k < S * S; k++) modelIn[k] = xT[k] / SIGMA_DATA;
-        System.arraycopy(upsampled, 0, modelIn, S * S, 4 * S * S);
-
-        LOG.debug("Decoder model called for chunk ({}, {}) tile pixels [{}, {}]-[{}, {}]", wi[1], wi[2], i1, j1, i1 + S, j1 + S);
-        float[] rawPred = decoderModel.runModel(modelIn, new long[]{1, 5, S, S}, new float[]{t}, null, null);
-
-        // sample = cos(t)*xT - sin(t)*sigma_data*(-rawPred); then / sigma_data
-        float[] newSample = new float[S * S];
-        for (int k = 0; k < S * S; k++) {
-            float pred = -rawPred[k];  // decoder model output is negated
-            newSample[k] = (cosT * xT[k] - sinT * SIGMA_DATA * pred) / SIGMA_DATA;
+            DecoderInputs inputs = buildDecoderInputs(windowIndices, latentSlices, t);
+            try {
+                float[] rawPred = decoderModel.runModel(
+                        inputs.modelInput(), new long[]{batch, 5, DECODER_TILE_SIZE, DECODER_TILE_SIZE},
+                        repeated(t, batch), null, null);
+                return buildDecoderOutputs(inputs.xT(), rawPred, batch, t, ww);
+            } catch (RuntimeException batchFailure) {
+                decoderBatchingAvailable = false;
+                if (decoderBatchFallbackLogged.compareAndSet(false, true)) {
+                    LOG.warn("Decoder batching was rejected; falling back to one window per inference: {}",
+                            batchFailure.getMessage());
+                }
+                return decoderIndividually(windowIndices, latentSlices, t, ww);
+            }
         }
-        FloatTensor result = new FloatTensor(new int[]{2, S, S});
-        for (int px = 0; px < S * S; px++) result.data[px] = newSample[px] * ww[px];
-        System.arraycopy(ww, 0, result.data, S * S, S * S);
-        return result;
+    }
+
+    private List<FloatTensor> decoderIndividually(
+            List<int[]> windowIndices, List<FloatTensor> latentSlices, float t, float[] ww) {
+        List<FloatTensor> outputs = new ArrayList<>(windowIndices.size());
+        for (int index = 0; index < windowIndices.size(); index++) {
+            List<int[]> oneWindow = List.of(windowIndices.get(index));
+            List<FloatTensor> oneLatent = List.of(latentSlices.get(index));
+            DecoderInputs inputs = buildDecoderInputs(oneWindow, oneLatent, t);
+            float[] rawPred = decoderModel.runModel(
+                    inputs.modelInput(), new long[]{1, 5, DECODER_TILE_SIZE, DECODER_TILE_SIZE},
+                    new float[]{t}, null, null);
+            outputs.add(buildDecoderOutputs(inputs.xT(), rawPred, 1, t, ww).get(0));
+        }
+        return outputs;
+    }
+
+    private DecoderInputs buildDecoderInputs(
+            List<int[]> windowIndices, List<FloatTensor> latentSlices, float t) {
+        int S = DECODER_TILE_SIZE;
+        int ST = DECODER_TILE_STRIDE;
+        int Slc = S / LATENT_COMPRESSION;
+        int cells = S * S;
+        int latentCells = Slc * Slc;
+        int batch = windowIndices.size();
+        float sinT = (float) Math.sin(t);
+        float[] xTBatch = new float[batch * cells];
+        float[] modelInput = new float[batch * 5 * cells];
+
+        for (int batchIndex = 0; batchIndex < batch; batchIndex++) {
+            int[] windowIndex = windowIndices.get(batchIndex);
+            FloatTensor latentSlice = latentSlices.get(batchIndex);
+            int i1 = windowIndex[1] * ST;
+            int j1 = windowIndex[2] * ST;
+            int modelOffset = batchIndex * 5 * cells;
+            int xTOffset = batchIndex * cells;
+
+            float[] noise = GaussianNoisePatch.generateFlat(
+                    seed + 5819, i1, j1, S, S, 1, S, S);
+            for (int pixel = 0; pixel < cells; pixel++) {
+                float xT = sinT * noise[pixel] * SIGMA_DATA;
+                xTBatch[xTOffset + pixel] = xT;
+                modelInput[modelOffset + pixel] = xT / SIGMA_DATA;
+            }
+
+            for (int channel = 0; channel < 4; channel++) {
+                int targetChannelOffset = modelOffset + (channel + 1) * cells;
+                int sourceChannelOffset = channel * latentCells;
+                for (int row = 0; row < S; row++) {
+                    int sourceRow = Math.min(Slc - 1, row / LATENT_COMPRESSION);
+                    int sourceRowOffset = sourceChannelOffset + sourceRow * Slc;
+                    int targetRowOffset = targetChannelOffset + row * S;
+                    for (int col = 0; col < S; col++) {
+                        int sourceCol = Math.min(Slc - 1, col / LATENT_COMPRESSION);
+                        int spatialPixel = sourceRow * Slc + sourceCol;
+                        int sourcePixel = sourceChannelOffset + spatialPixel;
+                        float weight = latentSlice.data[5 * latentCells + spatialPixel];
+                        modelInput[targetRowOffset + col] = weight > 1e-6f
+                                ? latentSlice.data[sourcePixel] / weight
+                                : 0f;
+                    }
+                }
+            }
+        }
+        return new DecoderInputs(modelInput, xTBatch);
+    }
+
+    private List<FloatTensor> buildDecoderOutputs(
+            float[] xTBatch, float[] rawPred, int batch, float t, float[] ww) {
+        int cells = DECODER_TILE_SIZE * DECODER_TILE_SIZE;
+        if (rawPred.length != batch * cells) {
+            throw new IllegalStateException(
+                    "Decoder output length " + rawPred.length + " does not match batch " + batch);
+        }
+        float cosT = (float) Math.cos(t);
+        float sinT = (float) Math.sin(t);
+        List<FloatTensor> outputs = new ArrayList<>(batch);
+        for (int batchIndex = 0; batchIndex < batch; batchIndex++) {
+            int offset = batchIndex * cells;
+            FloatTensor output = new FloatTensor(new int[]{2, DECODER_TILE_SIZE, DECODER_TILE_SIZE});
+            for (int pixel = 0; pixel < cells; pixel++) {
+                float pred = -rawPred[offset + pixel];
+                float sample = (cosT * xTBatch[offset + pixel] - sinT * SIGMA_DATA * pred) / SIGMA_DATA;
+                output.data[pixel] = sample * ww[pixel];
+            }
+            System.arraycopy(ww, 0, output.data, cells, cells);
+            outputs.add(output);
+        }
+        return outputs;
+    }
+
+    private static float[] repeated(float value, int count) {
+        float[] values = new float[count];
+        java.util.Arrays.fill(values, value);
+        return values;
+    }
+
+    private record DecoderInputs(float[] modelInput, float[] xT) {
     }
 
     // =========================================================================
@@ -527,6 +617,7 @@ public final class WorldPipeline implements AutoCloseable {
 
     private float[] computeClimate(int i1, int j1, int i2, int j2,
                                     float[] elevFlat, int H, int W) {
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.CLIMATE)) {
         int lc = LATENT_COMPRESSION;
         int S = 32 * lc;  // native pixels per coarse pixel in stride sense
 
@@ -593,6 +684,7 @@ public final class WorldPipeline implements AutoCloseable {
             }
         }
         return climate;
+        }
     }
 
     // =========================================================================

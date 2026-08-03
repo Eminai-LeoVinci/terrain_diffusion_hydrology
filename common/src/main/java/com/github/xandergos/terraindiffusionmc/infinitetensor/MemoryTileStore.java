@@ -94,7 +94,7 @@ public final class MemoryTileStore {
 
     void cacheWindow(String id, int[] windowIndex, FloatTensor output) {
         CacheState state = requireState(id);
-        List<Integer> key = toKey(windowIndex);
+        WindowKey key = new WindowKey(windowIndex);
 
         synchronized (state) {
             CacheEntry existing = state.windows.get(key);
@@ -120,12 +120,12 @@ public final class MemoryTileStore {
      */
     WindowLease leaseWindows(String id, List<int[]> windowIndices) {
         CacheState state = requireState(id);
-        LinkedHashMap<List<Integer>, FloatTensor> leased = new LinkedHashMap<>();
+        LinkedHashMap<WindowKey, FloatTensor> leased = new LinkedHashMap<>();
         List<CacheEntry> pinnedEntries = new ArrayList<>(windowIndices.size());
 
         synchronized (state) {
             for (int[] windowIndex : windowIndices) {
-                List<Integer> key = toKey(windowIndex);
+                WindowKey key = new WindowKey(windowIndex);
                 CacheEntry entry = state.windows.get(key);
                 if (entry == null) {
                     for (CacheEntry pinnedEntry : pinnedEntries) {
@@ -156,7 +156,7 @@ public final class MemoryTileStore {
     boolean isWindowCached(String id, int[] windowIndex) {
         CacheState state = requireState(id);
         synchronized (state) {
-            return state.windows.containsKey(toKey(windowIndex));
+            return state.windows.containsKey(new WindowKey(windowIndex));
         }
     }
 
@@ -207,7 +207,7 @@ public final class MemoryTileStore {
             return;
         }
 
-        Iterator<Map.Entry<List<Integer>, CacheEntry>> iterator = state.windows.entrySet().iterator();
+        Iterator<Map.Entry<WindowKey, CacheEntry>> iterator = state.windows.entrySet().iterator();
         while (state.sizeBytes > limitBytes && state.windows.size() > 1 && iterator.hasNext()) {
             CacheEntry entry = iterator.next().getValue();
             if (entry.pinCount != 0) {
@@ -218,16 +218,8 @@ public final class MemoryTileStore {
         }
     }
 
-    private static List<Integer> toKey(int[] windowIndex) {
-        List<Integer> key = new ArrayList<>(windowIndex.length);
-        for (int value : windowIndex) {
-            key.add(value);
-        }
-        return key;
-    }
-
     private static final class CacheState {
-        private final LinkedHashMap<List<Integer>, CacheEntry> windows =
+        private final LinkedHashMap<WindowKey, CacheEntry> windows =
                 new LinkedHashMap<>(16, 0.75f, true);
         private long sizeBytes;
     }
@@ -244,14 +236,14 @@ public final class MemoryTileStore {
     final class WindowLease implements AutoCloseable {
         private final String tensorId;
         private final CacheState state;
-        private final Map<List<Integer>, FloatTensor> windows;
+        private final Map<WindowKey, FloatTensor> windows;
         private final List<CacheEntry> pinnedEntries;
         private boolean closed;
 
         private WindowLease(
                 String tensorId,
                 CacheState state,
-                Map<List<Integer>, FloatTensor> windows,
+                Map<WindowKey, FloatTensor> windows,
                 List<CacheEntry> pinnedEntries) {
             this.tensorId = tensorId;
             this.state = state;
@@ -260,10 +252,11 @@ public final class MemoryTileStore {
         }
 
         FloatTensor get(int[] windowIndex) {
-            FloatTensor tensor = windows.get(toKey(windowIndex));
+            WindowKey key = new WindowKey(windowIndex);
+            FloatTensor tensor = windows.get(key);
             if (tensor == null) {
                 throw new IllegalStateException(
-                        "Window " + toKey(windowIndex) + " is not part of the active lease for tensor '" + tensorId + "'");
+                        "Window " + key + " is not part of the active lease for tensor '" + tensorId + "'");
             }
             return tensor;
         }

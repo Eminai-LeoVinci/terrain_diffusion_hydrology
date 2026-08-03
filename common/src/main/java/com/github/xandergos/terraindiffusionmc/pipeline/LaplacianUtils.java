@@ -50,6 +50,61 @@ public final class LaplacianUtils {
         return newLowres;
     }
 
+    /** Bilinear resize for a row-major flat array (align_corners=False, as in PyTorch). */
+    public static float[] bilinearResize(float[] src, int srcH, int srcW, int dstH, int dstW) {
+        if (src == null) throw new IllegalArgumentException("src must not be null");
+        if (srcH <= 0 || srcW <= 0 || dstH <= 0 || dstW <= 0) {
+            throw new IllegalArgumentException("resize dimensions must be positive");
+        }
+        if (src.length != Math.multiplyExact(srcH, srcW)) {
+            throw new IllegalArgumentException("src length does not match srcH * srcW");
+        }
+
+        float[] dst = new float[Math.multiplyExact(dstH, dstW)];
+        int[] row0 = new int[dstH];
+        int[] row1 = new int[dstH];
+        float[] rowWeight = new float[dstH];
+        int[] col0 = new int[dstW];
+        int[] col1 = new int[dstW];
+        float[] colWeight = new float[dstW];
+
+        for (int row = 0; row < dstH; row++) {
+            float sourceRow = ((row + 0.5f) * srcH / dstH) - 0.5f;
+            int lower = (int) Math.floor(sourceRow);
+            int upper = lower + 1;
+            rowWeight[row] = sourceRow - lower;
+            row0[row] = Math.max(0, Math.min(srcH - 1, lower));
+            row1[row] = Math.max(0, Math.min(srcH - 1, upper));
+        }
+        for (int col = 0; col < dstW; col++) {
+            float sourceCol = ((col + 0.5f) * srcW / dstW) - 0.5f;
+            int lower = (int) Math.floor(sourceCol);
+            int upper = lower + 1;
+            colWeight[col] = sourceCol - lower;
+            col0[col] = Math.max(0, Math.min(srcW - 1, lower));
+            col1[col] = Math.max(0, Math.min(srcW - 1, upper));
+        }
+
+        for (int row = 0; row < dstH; row++) {
+            int sourceRow0 = row0[row] * srcW;
+            int sourceRow1 = row1[row] * srcW;
+            int targetRow = row * dstW;
+            float wr = rowWeight[row];
+            float inverseWr = 1.0f - wr;
+            for (int col = 0; col < dstW; col++) {
+                int c0 = col0[col];
+                int c1 = col1[col];
+                float wc = colWeight[col];
+                float inverseWc = 1.0f - wc;
+                dst[targetRow + col] = inverseWr * inverseWc * src[sourceRow0 + c0]
+                        + inverseWr * wc * src[sourceRow0 + c1]
+                        + wr * inverseWc * src[sourceRow1 + c0]
+                        + wr * wc * src[sourceRow1 + c1];
+            }
+        }
+        return dst;
+    }
+
     /** Bilinear resize (align_corners=False, as in PyTorch). */
     public static float[][] bilinearResize(float[][] src, int dstH, int dstW) {
         int srcH = src.length, srcW = src[0].length;

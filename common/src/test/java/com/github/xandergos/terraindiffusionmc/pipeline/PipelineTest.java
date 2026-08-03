@@ -2,7 +2,7 @@ package com.github.xandergos.terraindiffusionmc.pipeline;
 
 import java.util.concurrent.atomic.AtomicLong;
 
-public class PipelineTest {
+public final class PipelineTest {
 
     private static long getProcessGpuMemMB() {
         long pid = ProcessHandle.current().pid();

@@ -2,6 +2,7 @@ package com.github.xandergos.terraindiffusionmc.explorer;
 
 import com.github.xandergos.terraindiffusionmc.biome.TerrainBiomeCatalog;
 import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
+import com.github.xandergos.terraindiffusionmc.hydrology.HydrologyProvider;
 import com.github.xandergos.terraindiffusionmc.infinitetensor.FloatTensor;
 import com.github.xandergos.terraindiffusionmc.pipeline.BiomeClassifier;
 import com.github.xandergos.terraindiffusionmc.pipeline.LocalTerrainProvider;
@@ -15,26 +16,28 @@ import org.slf4j.LoggerFactory;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.Executors;
+import java.util.zip.GZIPOutputStream;
 
 /**
- * Embedded terrain explorer HTTP server. Java port of
- * terrain_diffusion/inference/explorer/server.py.
+ * Embedded terrain explorer HTTP server.
  *
  * <p>Bound to 127.0.0.1 only. All pipeline calls are routed through
  * LocalTerrainProvider's inference thread for thread safety.
@@ -45,8 +48,9 @@ public final class ExplorerServer {
     private static final Gson GSON = new Gson();
 
     private static final String[] CHANNEL_NAMES = {"Elev", "p5", "Temp", "T std", "Precip", "Precip CV"};
-    private static final float NATIVE_RESOLUTION = WorldPipelineModelConfig.nativeResolution();
     private static final int DETAIL_PIPELINE_PADDING = 0;
+    private static final int HTTP_CACHE_SECONDS = 300;
+    private static final int GZIP_MINIMUM_BYTES = 4096;
 
     private static volatile HttpServer SERVER;
     private static volatile int SERVER_PORT = -1;
@@ -76,7 +80,7 @@ public final class ExplorerServer {
         server.createContext("/api/coarse_stats", ExplorerServer::handleCoarseStats);
         server.createContext("/api/detail.png", ExplorerServer::handleDetailPng);
         server.createContext("/api/detail_raw", ExplorerServer::handleDetailRaw);
-        // Single-thread executor matches Python's threaded=False
+        // Serialize requests because terrain inference is not reentrant.
         server.setExecutor(Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "terrain-explorer-http");
             t.setDaemon(true);
@@ -116,12 +120,13 @@ public final class ExplorerServer {
     }
 
     // =========================================================================
-    // Handlers — direct port of server.py routes
+    // HTTP handlers
     // =========================================================================
 
     /** GET / → serve index.html */
     private static void handleRoot(HttpExchange ex) throws IOException {
         if (!ex.getRequestMethod().equalsIgnoreCase("GET")) { send405(ex); return; }
+        if (!prepareCacheableResponse(ex, "explorer-index")) return;
         try (InputStream in = ExplorerServer.class.getResourceAsStream(
                 "/assets/terrain-diffusion-mc/explorer/index.html")) {
             if (in == null) {
@@ -129,7 +134,6 @@ public final class ExplorerServer {
                 return;
             }
             byte[] body = in.readAllBytes();
-            setNoStoreHeaders(ex);
             ex.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
             ex.sendResponseHeaders(200, body.length);
             ex.getResponseBody().write(body);
@@ -145,7 +149,7 @@ public final class ExplorerServer {
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("seed", Long.toUnsignedString(LocalTerrainProvider.getSeed()));
             resp.put("channels", Arrays.asList(CHANNEL_NAMES));
-            resp.put("native_resolution", NATIVE_RESOLUTION);
+            resp.put("native_resolution", WorldPipelineModelConfig.nativeResolution());
             int scale = WorldScaleManager.getCurrentScale();
             resp.put("scale", scale);
             resp.put("biomes", TerrainBiomeCatalog.indexToKeyMap());
@@ -197,12 +201,13 @@ public final class ExplorerServer {
     }
 
     /**
-     * GET /api/coarse.png — port of coarse_png() + _coarse_channel().
+     * GET /api/coarse.png.
      * Query params: channel, ci0, ci1, cj0, cj1, ch{0,2,3,4,5}_min/max
      * Response headers: X-Vmin, X-Vmax
      */
     private static void handleCoarsePng(HttpExchange ex) throws IOException {
         if (!ex.getRequestMethod().equalsIgnoreCase("GET")) { send405(ex); return; }
+        if (!prepareCacheableResponse(ex, "coarse-png")) return;
         try {
             Map<String, String> q = parseQuery(ex.getRequestURI());
             int channel = getInt(q, "channel", 0);
@@ -212,7 +217,7 @@ public final class ExplorerServer {
             float[] data = coarseChannel(ci0, ci1, cj0, cj1, channel);
             int H = ci1 - ci0, W = cj1 - cj0;
 
-            // Precipitation: log1p(max(v,0)) before normalizing (matches Python)
+            // Compress the precipitation range before normalization.
             float[] display = data.clone();
             if (channel == 4) {
                 for (int i = 0; i < display.length; i++)
@@ -229,7 +234,7 @@ public final class ExplorerServer {
                 rgba[0][i] = rgb[0]; rgba[1][i] = rgb[1]; rgba[2][i] = rgb[2]; rgba[3][i] = 1f;
             }
 
-            // Optional filter: dim non-matching pixels to 30% (matches Python rgba[~mask, :3] *= 0.3)
+            // Optional filter: dim non-matching pixels to 30%.
             int[] filterChs = {0, 2, 3, 4, 5};
             boolean filterActive = false;
             for (int ch : filterChs) {
@@ -258,7 +263,6 @@ public final class ExplorerServer {
             }
 
             byte[] png = toPng(rgba, H, W);
-            setNoStoreHeaders(ex);
             ex.getResponseHeaders().set("Content-Type", "image/png");
             ex.getResponseHeaders().set("X-Vmin", String.format("%.3f", vmin));
             ex.getResponseHeaders().set("X-Vmax", String.format("%.3f", vmax));
@@ -274,11 +278,12 @@ public final class ExplorerServer {
     }
 
     /**
-     * GET /api/coarse_data.json — port of coarse_data().
+     * GET /api/coarse_data.json.
      * Returns all 6 channel values as 2D arrays for client-side hover.
      */
     private static void handleCoarseData(HttpExchange ex) throws IOException {
         if (!ex.getRequestMethod().equalsIgnoreCase("GET")) { send405(ex); return; }
+        if (!prepareCacheableResponse(ex, "coarse-data")) return;
         try {
             Map<String, String> q = parseQuery(ex.getRequestURI());
             int ci0 = getInt(q, "ci0", -50), ci1 = getInt(q, "ci1", 50);
@@ -300,9 +305,10 @@ public final class ExplorerServer {
         }
     }
 
-    /** GET /api/coarse_stats — port of coarse_stats(). */
+    /** GET /api/coarse_stats. */
     private static void handleCoarseStats(HttpExchange ex) throws IOException {
         if (!ex.getRequestMethod().equalsIgnoreCase("GET")) { send405(ex); return; }
+        if (!prepareCacheableResponse(ex, "coarse-stats")) return;
         try {
             Map<String, String> q = parseQuery(ex.getRequestURI());
             int ci0 = getInt(q, "ci0", -50), ci1 = getInt(q, "ci1", 50);
@@ -324,11 +330,12 @@ public final class ExplorerServer {
     }
 
     /**
-     * GET /api/detail.png — port of detail_png().
+     * GET /api/detail.png.
      * Query params: ci, cj, detail_size, pan_i, pan_j, mode
      */
     private static void handleDetailPng(HttpExchange ex) throws IOException {
         if (!ex.getRequestMethod().equalsIgnoreCase("GET")) { send405(ex); return; }
+        if (!prepareCacheableResponse(ex, "detail-png")) return;
         try {
             Map<String, String> q = parseQuery(ex.getRequestURI());
             int ci         = getInt(q, "ci", 0);
@@ -372,7 +379,6 @@ public final class ExplorerServer {
                 }
             }
             byte[] png = toPng(rgba, H, W);
-            setNoStoreHeaders(ex);
             ex.getResponseHeaders().set("Content-Type", "image/png");
             ex.sendResponseHeaders(200, png.length);
             ex.getResponseBody().write(png);
@@ -385,13 +391,14 @@ public final class ExplorerServer {
     }
 
     /**
-     * GET /api/detail_raw — port of detail_raw().
+     * GET /api/detail_raw.
      * Binary: int16-LE elevation + optional int16-LE temperature in 0.01 C
      * + int16-LE biome + uint8 typed hydrology field.
      * Headers: X-Height, X-Width, X-Has-Temp, X-Has-Biome, X-Has-Water, X-Temp-Encoding.
      */
     private static void handleDetailRaw(HttpExchange ex) throws IOException {
         if (!ex.getRequestMethod().equalsIgnoreCase("GET")) { send405(ex); return; }
+        if (!prepareCacheableResponse(ex, "detail-raw")) return;
         try {
             Map<String, String> q = parseQuery(ex.getRequestURI());
             int ci         = getInt(q, "ci", 0);
@@ -416,19 +423,8 @@ public final class ExplorerServer {
             boolean hasWater = waterField != null;
             int cells = Math.multiplyExact(H, W);
             int payloadSize = cells * (hasTemp ? 6 : 4) + (hasWater ? cells : 0);
-            ByteBuffer payloadBuffer = ByteBuffer.allocate(payloadSize).order(ByteOrder.LITTLE_ENDIAN);
-            for (short value : elevation) payloadBuffer.putShort(value);
-            if (hasTemp) {
-                for (short value : temperature) payloadBuffer.putShort(value);
-            }
-            for (int index = 0; index < cells; index++) {
-                payloadBuffer.putShort(biomeIndexes != null ? biomeIndexes[index] : 0);
-            }
-            if (hasWater) payloadBuffer.put(waterField);
-            byte[] payload = payloadBuffer.array();
 
             ex.getResponseHeaders().set("Content-Type", "application/octet-stream");
-            setNoStoreHeaders(ex);
             ex.getResponseHeaders().set("X-Height", String.valueOf(H));
             ex.getResponseHeaders().set("X-Width", String.valueOf(W));
             ex.getResponseHeaders().set("X-Has-Temp", hasTemp ? "1" : "0");
@@ -436,9 +432,22 @@ public final class ExplorerServer {
             ex.getResponseHeaders().set("X-Has-Water", hasWater ? "1" : "0");
             ex.getResponseHeaders().set("X-Temp-Encoding", "int16-centi-celsius");
             ex.getResponseHeaders().set("Access-Control-Expose-Headers",
-                    "X-Height, X-Width, X-Has-Temp, X-Has-Biome, X-Has-Water, X-Temp-Encoding");
-            ex.sendResponseHeaders(200, payload.length);
-            ex.getResponseBody().write(payload);
+                    "X-Height, X-Width, X-Has-Temp, X-Has-Biome, X-Has-Water, X-Temp-Encoding, ETag");
+
+            boolean gzip = payloadSize >= GZIP_MINIMUM_BYTES && acceptsGzip(ex);
+            if (gzip) ex.getResponseHeaders().set("Content-Encoding", "gzip");
+            ex.sendResponseHeaders(200, gzip ? 0 : payloadSize);
+            try (OutputStream response = responseStream(ex, gzip)) {
+                byte[] buffer = new byte[64 * 1024];
+                writeLittleEndianShorts(response, elevation, buffer);
+                if (hasTemp) writeLittleEndianShorts(response, temperature, buffer);
+                if (biomeIndexes != null) {
+                    writeLittleEndianShorts(response, biomeIndexes, buffer);
+                } else {
+                    writeZeroShorts(response, cells, buffer);
+                }
+                if (hasWater) response.write(waterField);
+            }
         } catch (Exception e) {
             LOG.error("detail_raw error", e);
             sendError(ex, 400, e.getMessage());
@@ -460,7 +469,7 @@ public final class ExplorerServer {
     }
 
     // =========================================================================
-    // Coarse channel helper — port of _coarse_channel() in server.py
+    // Coarse channel helper
     // =========================================================================
 
     /**
@@ -550,7 +559,7 @@ public final class ExplorerServer {
 
         float[] classifierElevPadded = addOnePixelElevationPadding(elevPaddedWindow, paddedH, paddedW);
         short[] paddedBiomes = BiomeClassifier.classify(elevPaddedWindow, climatePaddedWindow,
-                i1 - pad, j1 - pad, classifierElevPadded, paddedH, paddedW, NATIVE_RESOLUTION);
+                i1 - pad, j1 - pad, classifierElevPadded, paddedH, paddedW, WorldPipelineModelConfig.nativeResolution());
 
         short[] out = new short[H * W];
         for (int r = 0; r < H; r++) {
@@ -617,12 +626,95 @@ public final class ExplorerServer {
     // HTTP utilities
     // =========================================================================
 
+    private static boolean prepareCacheableResponse(HttpExchange exchange, String representation) throws IOException {
+        Map<String, String> query = new TreeMap<>(parseQuery(exchange.getRequestURI()));
+        query.remove("_req");
+        String cacheKey = representation
+                + '|' + LocalTerrainProvider.getSeed()
+                + '|' + WorldScaleManager.getCurrentScale()
+                + '|' + HydrologyProvider.cacheFingerprint()
+                + '|' + exchange.getRequestURI().getPath()
+                + '|' + query;
+        String etag = "W/\"" + sha256Hex(cacheKey) + '"';
+        exchange.getResponseHeaders().set("ETag", etag);
+        exchange.getResponseHeaders().set(
+                "Cache-Control", "private, max-age=" + HTTP_CACHE_SECONDS + ", must-revalidate");
+        exchange.getResponseHeaders().set("Vary", "Accept-Encoding");
+        String requestEtag = exchange.getRequestHeaders().getFirst("If-None-Match");
+        if (requestEtag != null && requestEtag.contains(etag)) {
+            exchange.sendResponseHeaders(304, -1);
+            exchange.close();
+            return false;
+        }
+        return true;
+    }
+
+    private static String sha256Hex(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8));
+            char[] hex = new char[digest.length * 2];
+            char[] alphabet = "0123456789abcdef".toCharArray();
+            for (int index = 0; index < digest.length; index++) {
+                int unsigned = digest[index] & 0xFF;
+                hex[index * 2] = alphabet[unsigned >>> 4];
+                hex[index * 2 + 1] = alphabet[unsigned & 0x0F];
+            }
+            return new String(hex);
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("SHA-256 unavailable", exception);
+        }
+    }
+
+    private static boolean acceptsGzip(HttpExchange exchange) {
+        String accepted = exchange.getRequestHeaders().getFirst("Accept-Encoding");
+        return accepted != null && accepted.toLowerCase(java.util.Locale.ROOT).contains("gzip");
+    }
+
+    private static OutputStream responseStream(HttpExchange exchange, boolean gzip) throws IOException {
+        OutputStream buffered = new BufferedOutputStream(exchange.getResponseBody(), 64 * 1024);
+        return gzip ? new GZIPOutputStream(buffered, 64 * 1024) : buffered;
+    }
+
+    private static void writeLittleEndianShorts(
+            OutputStream output, short[] values, byte[] buffer) throws IOException {
+        int valueOffset = 0;
+        int valuesPerChunk = buffer.length / 2;
+        while (valueOffset < values.length) {
+            int count = Math.min(valuesPerChunk, values.length - valueOffset);
+            for (int index = 0; index < count; index++) {
+                short value = values[valueOffset + index];
+                int byteOffset = index * 2;
+                buffer[byteOffset] = (byte) value;
+                buffer[byteOffset + 1] = (byte) (value >>> 8);
+            }
+            output.write(buffer, 0, count * 2);
+            valueOffset += count;
+        }
+    }
+
+    private static void writeZeroShorts(
+            OutputStream output, int count, byte[] buffer) throws IOException {
+        Arrays.fill(buffer, (byte) 0);
+        int remainingBytes = Math.multiplyExact(count, 2);
+        while (remainingBytes > 0) {
+            int chunk = Math.min(remainingBytes, buffer.length);
+            output.write(buffer, 0, chunk);
+            remainingBytes -= chunk;
+        }
+    }
+
     private static void sendJson(HttpExchange ex, int status, Object obj) throws IOException {
         byte[] body = GSON.toJson(obj).getBytes(StandardCharsets.UTF_8);
-        setNoStoreHeaders(ex);
+        if (!ex.getResponseHeaders().containsKey("ETag")) setNoStoreHeaders(ex);
         ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
-        ex.sendResponseHeaders(status, body.length);
-        try (OutputStream os = ex.getResponseBody()) { os.write(body); }
+        ex.getResponseHeaders().set("Vary", "Accept-Encoding");
+        boolean gzip = body.length >= GZIP_MINIMUM_BYTES && acceptsGzip(ex);
+        if (gzip) ex.getResponseHeaders().set("Content-Encoding", "gzip");
+        ex.sendResponseHeaders(status, gzip ? 0 : body.length);
+        try (OutputStream output = responseStream(ex, gzip)) {
+            output.write(body);
+        }
         ex.close();
     }
 
@@ -633,6 +725,8 @@ public final class ExplorerServer {
     }
 
     private static void sendError(HttpExchange ex, int status, String msg) throws IOException {
+        ex.getResponseHeaders().remove("ETag");
+        setNoStoreHeaders(ex);
         Map<String, String> err = new HashMap<>();
         err.put("error", msg != null ? msg : "unknown error");
         sendJson(ex, status, err);

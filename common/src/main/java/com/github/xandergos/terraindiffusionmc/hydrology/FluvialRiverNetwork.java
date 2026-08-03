@@ -1,6 +1,8 @@
 package com.github.xandergos.terraindiffusionmc.hydrology;
 
 import com.github.xandergos.terraindiffusionmc.biome.TerrainBiomeCatalog;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceStage;
+import com.github.xandergos.terraindiffusionmc.performance.PerformanceTelemetry;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -15,10 +17,15 @@ import java.util.Map;
  * downstream and across confluences.</p>
  */
 public final class FluvialRiverNetwork {
+    public static final byte HYDROLOGY_CLASS_OTHER = 0;
+    public static final byte HYDROLOGY_CLASS_ARID = 1;
+    public static final byte HYDROLOGY_CLASS_WETLAND = 2;
+    public static final byte HYDROLOGY_CLASS_DESERT = 3;
+
     private static final float SEA_LEVEL_METERS = 0.0f;
     private static final float MIN_VISIBLE_FLOW = 0.18f;
     private static final float RILL_FLOW = 0.08f;
-    private static final float FLATLAND_START_FLOW = 1.65f;
+    private static final float FLATLAND_START_FLOW = 2.80f;
     private static final float FLAT_RELIEF_METERS = 10.0f;
     private static final float HIGH_RELIEF_METERS = 72.0f;
     private static final int FLATLAND_MIN_UPSTREAM_LENGTH_PX = 30;
@@ -27,13 +34,14 @@ public final class FluvialRiverNetwork {
 
     private static final float LAKE_MIN_DEPTH_M = 0.75f;
     private static final float LAKE_LEVEL_EPSILON_M = 0.10f;
-    private static final int DESERT_LARGE_LAKE_MIN_CELLS = 24;
-    private static final float DESERT_LARGE_LAKE_MIN_DEPTH_M = 4.5f;
-    private static final float DESERT_LARGE_LAKE_MIN_FLOW = 1.8f;
-    private static final float DESERT_LAKE_SHORE_FRACTION = 0.28f;
+    private static final int MIN_LAKE_CELLS = 2;
+    private static final float MIN_SPILLING_LAKE_BALANCE = 0.20f;
+    private static final float MIN_RETAINED_LAKE_FRACTION = 0.10f;
+    private static final float MAX_ENDORHEIC_LEVEL_DROP_FRACTION = 0.92f;
     private static final float MAX_LAKE_DEPTH_BLOCKS = 8.0f;
 
-    private static final float MIN_CHANNEL_RADIUS_PX = 0.26f;
+    private static final float MIN_CHANNEL_RADIUS_PX = 0.30f;
+    private static final float CHANNEL_RADIUS_BOOST = 1.22f;
     private static final float MAX_CHANNEL_RADIUS_PX = 8.0f;
     private static final float MAX_CHANNEL_DEPTH_BLOCKS = 6.0f;
     private static final float CHANNEL_SAMPLE_STEP_PX = 0.20f;
@@ -77,29 +85,91 @@ public final class FluvialRiverNetwork {
             int height,
             int width,
             float pixelSizeM) {
+        byte[] hydrologyClasses = null;
+        if (sourceBiomes != null) {
+            hydrologyClasses = new byte[sourceBiomes.length];
+            for (int index = 0; index < sourceBiomes.length; index++) {
+                hydrologyClasses[index] = hydrologyClassForBiome(sourceBiomes[index]);
+            }
+        }
+        return buildWithClasses(i0, j0, elevation, climate, hydrologyClasses,
+                null, height, width, pixelSizeM);
+    }
+
+    public static RiverResult buildWithClasses(
+            int i0,
+            int j0,
+            float[] elevation,
+            float[] climate,
+            byte[] hydrologyClasses,
+            int height,
+            int width,
+            float pixelSizeM) {
+        return buildWithClasses(i0, j0, elevation, climate, hydrologyClasses,
+                null, height, width, pixelSizeM);
+    }
+
+    public static RiverResult buildWithClasses(
+            int i0,
+            int j0,
+            float[] elevation,
+            float[] climate,
+            byte[] hydrologyClasses,
+            float[] externalRunoff,
+            int height,
+            int width,
+            float pixelSizeM) {
         int n = height * width;
         if (elevation.length != n) {
             throw new IllegalArgumentException("elevation length does not match grid shape");
         }
-        if (sourceBiomes != null && sourceBiomes.length != n) {
+        if (hydrologyClasses != null && hydrologyClasses.length != n) {
             throw new IllegalArgumentException("source biome length does not match grid shape");
+        }
+        if (externalRunoff != null && externalRunoff.length != n) {
+            throw new IllegalArgumentException("external runoff length does not match grid shape");
         }
         if (height <= 2 || width <= 2) {
             return RiverResult.empty(elevation, height, width);
         }
 
-        PriorityFlood flood = runPriorityFlood(i0, j0, elevation, height, width);
-        RunoffFields runoff = accumulateRunoff(
-                elevation, climate, sourceBiomes,
-                flood.downstream, flood.order, flood.orderSize,
-                height, width, pixelSizeM);
-        LakeBasinAnalysis basins = analyzeLakeBasins(
-                elevation, flood.filledSurface, flood.downstream, flood.order, flood.orderSize,
-                runoff.total(), sourceBiomes, height, width);
-        boolean[] visibleChannels = selectVisibleChannels(
-                elevation, flood.downstream, flood.order, flood.orderSize,
-                runoff.total(), runoff.sourceEligible(), sourceBiomes,
-                basins.forcedOutletStarts(), height, width);
+        PriorityFlood flood;
+        int[] basinDownstream;
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.PRIORITY_FLOOD)) {
+            flood = runPriorityFlood(i0, j0, elevation, height, width);
+            // Keep the flood tree for basin membership. Replacing it with the D8 graph can split one flat
+            // depression into several local outlets and give a single lake multiple water planes.
+            basinDownstream = flood.downstream;
+            flood = new PriorityFlood(
+                    flood.filledSurface,
+                    resolveD8Flow(flood.filledSurface, flood.downstream, flood.order, flood.orderSize, height, width),
+                    flood.order,
+                    flood.orderSize);
+        }
+        RunoffFields runoff;
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.CHANNELS)) {
+            runoff = accumulateRunoff(
+                    elevation, climate, hydrologyClasses, externalRunoff,
+                    flood.downstream, flood.order, flood.orderSize,
+                    height, width, pixelSizeM);
+        }
+        LakeBasinAnalysis basins;
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.BASINS)) {
+            basins = analyzeLakeBasins(
+                    elevation, flood.filledSurface, basinDownstream, flood.order, flood.orderSize,
+                    runoff.total(), runoff.sourceEligible(), climate, hydrologyClasses, height, width);
+            retainEndorheicRunoff(runoff, basins, flood.downstream);
+        }
+        long[] visibleChannels;
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.CHANNELS)) {
+            visibleChannels = selectVisibleChannels(
+                    elevation, flood.downstream, flood.order, flood.orderSize,
+                    runoff.total(), runoff.sourceEligible(), hydrologyClasses, externalRunoff,
+                    height, width);
+        }
+
+        byte[] strahlerOrder = computeStrahlerOrder(
+                flood.downstream, flood.order, flood.orderSize, visibleChannels);
 
         float[] adjustedElevation = elevation.clone();
         float[] river = new float[n];
@@ -108,13 +178,17 @@ public final class FluvialRiverNetwork {
         float[] waterSurfacePriority = new float[n];
         Arrays.fill(waterSurface, Float.NaN);
 
-        carveLakes(elevation, flood.filledSurface, runoff.total(), sourceBiomes, basins,
-                adjustedElevation, lake, waterSurface, waterSurfacePriority, height, width, pixelSizeM);
-        carveChannels(
-                i0, j0, elevation, flood.filledSurface, flood.downstream, runoff.total(), visibleChannels,
-                adjustedElevation, river, waterSurface, waterSurfacePriority,
-                height, width, pixelSizeM);
-        softenChannelBanks(adjustedElevation, river, height, width);
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.BASINS)) {
+            carveLakes(elevation, runoff.total(), basins,
+                    adjustedElevation, lake, waterSurface, waterSurfacePriority, height, width, pixelSizeM);
+        }
+        try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.CHANNELS)) {
+            carveChannels(
+                    i0, j0, elevation, flood.filledSurface, flood.downstream, runoff.total(), visibleChannels,
+                    strahlerOrder, adjustedElevation, river, waterSurface, waterSurfacePriority,
+                    height, width, pixelSizeM);
+            softenChannelBanks(adjustedElevation, river, height, width);
+        }
 
         return new RiverResult(adjustedElevation, river, lake, waterSurface, height, width);
     }
@@ -221,7 +295,7 @@ public final class FluvialRiverNetwork {
 
     private static PriorityFlood runPriorityFlood(int i0, int j0, float[] elevation, int height, int width) {
         int n = height * width;
-        boolean[] visited = new boolean[n];
+        long[] visited = newBitSet(n);
         float[] filled = new float[n];
         int[] downstream = new int[n];
         int[] order = new int[n];
@@ -234,8 +308,8 @@ public final class FluvialRiverNetwork {
                 boolean edge = r == 0 || c == 0 || r == height - 1 || c == width - 1;
                 boolean ocean = elevation[idx] <= SEA_LEVEL_METERS;
                 if (!edge && !ocean) continue;
-                if (visited[idx]) continue;
-                visited[idx] = true;
+                if (bitIsSet(visited, idx)) continue;
+                bitSet(visited, idx);
                 filled[idx] = elevation[idx];
                 queue.add(idx);
             }
@@ -252,8 +326,8 @@ public final class FluvialRiverNetwork {
                 int nc = c + DC[k];
                 if (nr < 0 || nr >= height || nc < 0 || nc >= width) continue;
                 int ni = nr * width + nc;
-                if (visited[ni]) continue;
-                visited[ni] = true;
+                if (bitIsSet(visited, ni)) continue;
+                bitSet(visited, ni);
                 downstream[ni] = idx;
                 filled[ni] = Math.max(elevation[ni], filled[idx]);
                 queue.add(ni);
@@ -263,10 +337,66 @@ public final class FluvialRiverNetwork {
         return new PriorityFlood(filled, downstream, order, orderSize);
     }
 
+    /**
+     * Resolve deterministic D8 flow on the filled surface. Equal-height flats drain toward an earlier
+     * priority-flood cell, which guarantees an acyclic graph while avoiding the arbitrary flood-tree parent
+     * whenever a steeper local neighbour exists.
+     */
+    private static int[] resolveD8Flow(
+            float[] filledSurface,
+            int[] floodParent,
+            int[] order,
+            int orderSize,
+            int height,
+            int width) {
+        int n = height * width;
+        int[] rank = new int[n];
+        Arrays.fill(rank, Integer.MAX_VALUE);
+        for (int oi = 0; oi < orderSize; oi++) rank[order[oi]] = oi;
+
+        int[] downstream = new int[n];
+        Arrays.fill(downstream, -1);
+        for (int idx = 0; idx < n; idx++) {
+            int row = idx / width;
+            int col = idx - row * width;
+            if (row == 0 || col == 0 || row == height - 1 || col == width - 1) continue;
+
+            int best = -1;
+            float bestSlope = 0.0f;
+            int bestRank = Integer.MAX_VALUE;
+            for (int direction = 0; direction < 8; direction++) {
+                int sampleRow = row + DR[direction];
+                int sampleCol = col + DC[direction];
+                int candidate = sampleRow * width + sampleCol;
+                float drop = filledSurface[idx] - filledSurface[candidate];
+                if (drop > LAKE_LEVEL_EPSILON_M) {
+                    float slope = drop / DIST[direction];
+                    if (slope > bestSlope + EPS
+                            || (Math.abs(slope - bestSlope) <= EPS && candidate < best)) {
+                        best = candidate;
+                        bestSlope = slope;
+                        bestRank = rank[candidate];
+                    }
+                } else if (Math.abs(drop) <= LAKE_LEVEL_EPSILON_M
+                        && rank[candidate] < rank[idx]
+                        && bestSlope <= EPS
+                        && (rank[candidate] < bestRank
+                        || (rank[candidate] == bestRank && candidate < best))) {
+                    best = candidate;
+                    bestRank = rank[candidate];
+                }
+            }
+            if (best < 0) best = floodParent[idx];
+            downstream[idx] = best;
+        }
+        return downstream;
+    }
+
     private static RunoffFields accumulateRunoff(
             float[] elevation,
             float[] climate,
-            short[] sourceBiomes,
+            byte[] hydrologyClasses,
+            float[] externalRunoff,
             int[] downstream,
             int[] order,
             int orderSize,
@@ -282,10 +412,13 @@ public final class FluvialRiverNetwork {
                 continue;
             }
             float local = localRunoff(idx, elevation[idx], climate, n) * cellAreaKm2;
-            total[idx] = local;
-            if (sourceBiomes == null || biomeCanSourceRiver(sourceBiomes[idx])) {
+            float imported = externalRunoff == null ? 0.0f : Math.max(0.0f, externalRunoff[idx]);
+            total[idx] = local + imported;
+            if (hydrologyClasses == null || hydrologyClassCanSourceRiver(hydrologyClasses[idx])) {
                 sourceEligible[idx] = local;
             }
+            // Imported flow is already an established catchment and may cross arid terrain.
+            sourceEligible[idx] += imported;
         }
 
         for (int oi = orderSize - 1; oi >= 0; oi--) {
@@ -310,7 +443,9 @@ public final class FluvialRiverNetwork {
             int[] order,
             int orderSize,
             float[] accumulation,
-            short[] sourceBiomes,
+            float[] sourceEligibleAccumulation,
+            float[] climate,
+            byte[] hydrologyClasses,
             int height,
             int width) {
         int n = height * width;
@@ -338,33 +473,60 @@ public final class FluvialRiverNetwork {
             outletByCell[idx] = outlet;
 
             BasinStats stats = basinStats.computeIfAbsent(outlet, ignored -> new BasinStats(outlet));
-            short biome = sourceBiomes != null ? sourceBiomes[idx] : TerrainBiomeCatalog.PLAINS;
-            stats.observe(idx, depth, accumulation[idx], biome);
+            byte hydrologyClass = hydrologyClassAt(hydrologyClasses, idx);
+            stats.observe(
+                    filledSurface[idx],
+                    depth,
+                    accumulation[idx],
+                    sourceEligibleAccumulation[idx],
+                    climateValue(climate, 0, idx, n, 8.0f),
+                    climateValue(climate, 2, idx, n, 900.0f),
+                    climateValue(climate, 3, idx, n, 35.0f),
+                    hydrologyClass);
         }
 
-        boolean[] forcedOutletStarts = new boolean[n];
-        boolean[] outletCorridor = new boolean[n];
         for (BasinStats stats : basinStats.values()) {
             stats.finish();
-            if (!stats.visible || stats.outlet < 0 || stats.outlet >= n) continue;
+        }
+        return new LakeBasinAnalysis(outletByCell, basinStats);
+    }
 
-            // Every visible lake with an outlet creates a channel. Desert lakes only reach this point when large.
-            forcedOutletStarts[stats.outlet] = true;
-            int down = downstream[stats.outlet];
-            if (down >= 0 && down < n) forcedOutletStarts[down] = true;
-
-            // Retain a one-cell hydraulic connection through heavily reduced desert lake shorelines.
-            int cursor = stats.dominantCell;
+    /**
+     * Remove the runoff retained by closed basins from every downstream cell. Without this correction the
+     * priority-flood graph would still export a dry-basin contribution and could create a phantom river below an
+     * endorheic lake even though no water reaches its spillway.
+     */
+    private static void retainEndorheicRunoff(
+            RunoffFields runoff,
+            LakeBasinAnalysis basinAnalysis,
+            int[] downstream) {
+        int n = downstream.length;
+        for (BasinStats stats : basinAnalysis.basins().values()) {
+            if (stats.reachesSpillway() || !stats.hasOutlet()) continue;
+            int cursor = stats.outlet;
             int guard = 0;
             while (cursor >= 0 && cursor < n && guard++ < n) {
-                if (outletByCell[cursor] != stats.outlet) break;
-                outletCorridor[cursor] = true;
+                runoff.total()[cursor] = Math.max(0.0f,
+                        runoff.total()[cursor] - stats.retainedRunoff);
+                runoff.sourceEligible()[cursor] = Math.max(0.0f,
+                        runoff.sourceEligible()[cursor] - stats.retainedEligibleRunoff);
                 int next = downstream[cursor];
                 if (next < 0 || next == cursor) break;
                 cursor = next;
             }
         }
-        return new LakeBasinAnalysis(outletByCell, basinStats, forcedOutletStarts, outletCorridor);
+    }
+
+    private static float climateValue(
+            float[] climate,
+            int channel,
+            int index,
+            int cells,
+            float fallback) {
+        int offset = channel * cells + index;
+        return climate != null && offset >= 0 && offset < climate.length && Float.isFinite(climate[offset])
+                ? climate[offset]
+                : fallback;
     }
 
     /**
@@ -372,49 +534,50 @@ public final class FluvialRiverNetwork {
      * plains are spatially de-duplicated by hydraulic score, so short parallel rills collapse into the dominant local
      * drainage line. Jungle, swamp and mangrove biomes deliberately bypass this clamping.
      */
-    private static boolean[] selectVisibleChannels(
+    private static long[] selectVisibleChannels(
             float[] elevation,
             int[] downstream,
             int[] order,
             int orderSize,
             float[] totalAccumulation,
             float[] sourceEligibleAccumulation,
-            short[] sourceBiomes,
-            boolean[] forcedOutletStarts,
+            byte[] hydrologyClasses,
+            float[] externalRunoff,
             int height,
             int width) {
         int n = elevation.length;
-        boolean[] selectedStarts = new boolean[n];
-        boolean[] visible = new boolean[n];
+        long[] selectedStarts = newBitSet(n);
+        long[] visible = newBitSet(n);
         int[] longestUpstream = longestUpstreamLengths(downstream, order, orderSize);
-        float[] relief = new float[n];
+        byte[] relief = new byte[n];
 
         long[] flatCandidates = new long[Math.max(256, n / 256)];
         int flatCandidateCount = 0;
         for (int idx = 0; idx < n; idx++) {
             if (elevation[idx] <= SEA_LEVEL_METERS) continue;
-            short biome = sourceBiomes != null ? sourceBiomes[idx] : TerrainBiomeCatalog.PLAINS;
+            byte hydrologyClass = hydrologyClassAt(hydrologyClasses, idx);
             float reliefFactor = localReliefFactor(idx, elevation, height, width);
-            relief[idx] = reliefFactor;
+            relief[idx] = quantizeUnit(reliefFactor);
 
-            if (forcedOutletStarts != null && forcedOutletStarts[idx]) {
-                selectedStarts[idx] = true;
+            if (externalRunoff != null
+                    && externalRunoff[idx] >= MIN_VISIBLE_FLOW
+                    && isLocalMaximum(idx, externalRunoff, height, width)) {
+                bitSet(selectedStarts, idx);
                 continue;
             }
 
-            boolean unclamped = biomeSkipsFlatlandClamping(biome);
+            boolean unclamped = hydrologyClassSkipsFlatlandClamping(hydrologyClass);
             float startFlow = unclamped
                     ? RILL_FLOW * 0.72f
                     : RILL_FLOW + (FLATLAND_START_FLOW - RILL_FLOW) * (1.0f - reliefFactor);
             int minimumLength = unclamped ? 0 : Math.round(
                     FLATLAND_MIN_UPSTREAM_LENGTH_PX * (1.0f - reliefFactor));
-            boolean candidate = biomeCanSourceRiver(biome)
-                    && sourceEligibleAccumulation[idx] >= startFlow
+            boolean candidate = sourceEligibleAccumulation[idx] >= startFlow
                     && longestUpstream[idx] >= minimumLength;
             if (!candidate) continue;
 
             if (unclamped || reliefFactor >= 0.58f) {
-                selectedStarts[idx] = true;
+                bitSet(selectedStarts, idx);
                 continue;
             }
 
@@ -428,40 +591,85 @@ public final class FluvialRiverNetwork {
         }
 
         byte[] blocked = new byte[n];
-        if (forcedOutletStarts != null) {
-            for (int idx = 0; idx < n; idx++) {
-                if (forcedOutletStarts[idx]) {
-                    suppressNearbyHeadwaters(blocked, idx, 7, height, width);
-                }
-            }
-        }
         Arrays.sort(flatCandidates, 0, flatCandidateCount);
         for (int candidateIndex = flatCandidateCount - 1; candidateIndex >= 0; candidateIndex--) {
             int idx = (int) flatCandidates[candidateIndex];
             if (blocked[idx] != 0) continue;
-            selectedStarts[idx] = true;
+            bitSet(selectedStarts, idx);
             int radius = Math.round(FLAT_HEADWATER_SPACING_MAX_PX
-                    - relief[idx] * (FLAT_HEADWATER_SPACING_MAX_PX - FLAT_HEADWATER_SPACING_MIN_PX));
+                    - decodeUnit(relief[idx]) * (FLAT_HEADWATER_SPACING_MAX_PX - FLAT_HEADWATER_SPACING_MIN_PX));
             suppressNearbyHeadwaters(blocked, idx, radius, height, width);
         }
 
-        boolean[] established = selectedStarts.clone();
+        long[] established = selectedStarts.clone();
         for (int oi = orderSize - 1; oi >= 0; oi--) {
             int idx = order[oi];
-            if (elevation[idx] <= SEA_LEVEL_METERS || !established[idx]) continue;
-            visible[idx] = true;
+            if (elevation[idx] <= SEA_LEVEL_METERS || !bitIsSet(established, idx)) continue;
+            bitSet(visible, idx);
             int down = downstream[idx];
             if (down >= 0 && down < n) {
                 // Desert and badlands cannot start a river, but never interrupt one that already exists.
-                established[down] = true;
+                bitSet(established, down);
             }
         }
         return visible;
     }
 
+    private static byte[] computeStrahlerOrder(
+            int[] downstream,
+            int[] order,
+            int orderSize,
+            long[] visibleChannels) {
+        int n = downstream.length;
+        byte[] streamOrder = new byte[n];
+        byte[] maximumUpstream = new byte[n];
+        byte[] maximumCount = new byte[n];
+        for (int oi = orderSize - 1; oi >= 0; oi--) {
+            int index = order[oi];
+            if (!bitIsSet(visibleChannels, index)) continue;
+            int upstreamOrder = maximumUpstream[index] & 0xFF;
+            int ownOrder = upstreamOrder == 0
+                    ? 1
+                    : upstreamOrder + ((maximumCount[index] & 0xFF) >= 2 ? 1 : 0);
+            ownOrder = Math.min(15, ownOrder);
+            streamOrder[index] = (byte) ownOrder;
+
+            int down = downstream[index];
+            if (down < 0 || down >= n || !bitIsSet(visibleChannels, down)) continue;
+            int currentMaximum = maximumUpstream[down] & 0xFF;
+            if (ownOrder > currentMaximum) {
+                maximumUpstream[down] = (byte) ownOrder;
+                maximumCount[down] = 1;
+            } else if (ownOrder == currentMaximum && (maximumCount[down] & 0xFF) < 2) {
+                maximumCount[down]++;
+            }
+        }
+        return streamOrder;
+    }
+
     private static long packPositiveFloatAndIndex(float score, int index) {
         long scoreBits = Float.floatToRawIntBits(Math.max(0.0f, score)) & 0xFFFFFFFFL;
         return (scoreBits << 32) | (index & 0xFFFFFFFFL);
+    }
+
+    private static boolean isLocalMaximum(int index, float[] values, int height, int width) {
+        int row = index / width;
+        int col = index - row * width;
+        float value = values[index];
+        for (int dr = -1; dr <= 1; dr++) {
+            int sampleRow = row + dr;
+            if (sampleRow < 0 || sampleRow >= height) continue;
+            for (int dc = -1; dc <= 1; dc++) {
+                int sampleCol = col + dc;
+                if (sampleCol < 0 || sampleCol >= width || (dr == 0 && dc == 0)) continue;
+                int sample = sampleRow * width + sampleCol;
+                if (values[sample] > value + EPS
+                        || (Math.abs(values[sample] - value) <= EPS && sample < index)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static void suppressNearbyHeadwaters(byte[] blocked, int index, int radius, int height, int width) {
@@ -511,29 +719,40 @@ public final class FluvialRiverNetwork {
         return smoothstep(FLAT_RELIEF_METERS, HIGH_RELIEF_METERS, maximum - minimum);
     }
 
-    private static boolean biomeCanSourceRiver(short biome) {
-        return biome != TerrainBiomeCatalog.BADLANDS
-                && biome != TerrainBiomeCatalog.ERODED_BADLANDS
-                && biome != TerrainBiomeCatalog.WOODED_BADLANDS
-                && biome != TerrainBiomeCatalog.DESERT;
-    }
-
-    private static boolean biomeSkipsFlatlandClamping(short biome) {
-        return biome == TerrainBiomeCatalog.JUNGLE
+    public static byte hydrologyClassForBiome(short biome) {
+        if (biome == TerrainBiomeCatalog.DESERT) return HYDROLOGY_CLASS_DESERT;
+        if (biome == TerrainBiomeCatalog.BADLANDS
+                || biome == TerrainBiomeCatalog.ERODED_BADLANDS
+                || biome == TerrainBiomeCatalog.WOODED_BADLANDS) {
+            return HYDROLOGY_CLASS_ARID;
+        }
+        if (biome == TerrainBiomeCatalog.JUNGLE
                 || biome == TerrainBiomeCatalog.SPARSE_JUNGLE
                 || biome == TerrainBiomeCatalog.BAMBOO_JUNGLE
                 || biome == TerrainBiomeCatalog.SWAMP
-                || biome == TerrainBiomeCatalog.MANGROVE_SWAMP;
+                || biome == TerrainBiomeCatalog.MANGROVE_SWAMP) {
+            return HYDROLOGY_CLASS_WETLAND;
+        }
+        return HYDROLOGY_CLASS_OTHER;
     }
 
-    private static boolean isDesert(short biome) {
-        return biome == TerrainBiomeCatalog.DESERT;
+    private static byte hydrologyClassAt(byte[] hydrologyClasses, int index) {
+        return hydrologyClasses == null ? HYDROLOGY_CLASS_OTHER : hydrologyClasses[index];
+    }
+
+    private static boolean hydrologyClassCanSourceRiver(byte hydrologyClass) {
+        return hydrologyClass != HYDROLOGY_CLASS_ARID
+                && hydrologyClass != HYDROLOGY_CLASS_DESERT;
+    }
+
+    private static boolean hydrologyClassSkipsFlatlandClamping(byte hydrologyClass) {
+        return hydrologyClass == HYDROLOGY_CLASS_WETLAND;
     }
 
     private static float localRunoff(int idx, float elevationM, float[] climate, int n) {
         if (climate == null || climate.length < 4 * n) {
             float altitude = Math.max(0.0f, elevationM);
-            return 0.35f + 0.45f * clamp01(altitude / 2500.0f);
+            return 0.30f + 0.42f * clamp01(altitude / 2500.0f);
         }
         float temp = climate[idx];
         float precipMm = Math.max(0.0f, climate[2 * n + idx]);
@@ -541,18 +760,42 @@ public final class FluvialRiverNetwork {
         float altitude = Math.max(0.0f, elevationM);
 
         float wetness = precipMm / 1000.0f;
-        float runoffCoefficient = 0.18f + 0.28f * clamp01((precipMm - 350.0f) / 1650.0f);
+        float runoffCoefficient = 0.12f + 0.34f * clamp01((precipMm - 250.0f) / 1550.0f);
         runoffCoefficient += 0.10f * clamp01(altitude / 3000.0f);
-        runoffCoefficient += temp < 2.0f ? 0.08f : 0.0f;
-        runoffCoefficient *= 1.0f + 0.18f * clamp01(precipCv / 120.0f);
-        return Math.max(0.035f, wetness * runoffCoefficient);
+        runoffCoefficient += temp < 2.0f ? 0.10f : 0.0f;
+
+        float retention = warmClimateRunoffRetention(temp, precipMm, precipCv);
+        runoffCoefficient *= retention;
+
+        return Math.max(0.0025f * retention, wetness * Math.max(0.015f, runoffCoefficient));
+    }
+
+    /** Reduces runoff only when heat can drive evaporation, with stronger loss in dry seasonal climates. */
+    static float warmClimateRunoffRetention(
+            float temperatureC,
+            float precipitationMm,
+            float precipitationCv) {
+        float heat = smoothstep(18.0f, 36.0f, temperatureC);
+        float dryness = 1.0f - clamp01((precipitationMm - 250.0f) / 1750.0f);
+        float seasonality = clamp01((precipitationCv - 35.0f) / 100.0f);
+        float loss = 0.72f * heat * (0.45f + 0.40f * dryness + 0.15f * seasonality);
+        return Math.max(0.24f, 1.0f - loss);
+    }
+
+    /** Open lake surfaces lose more water than soil runoff, but cold dry basins are not treated as deserts. */
+    static float warmClimateLakeEvaporationLoss(
+            float temperatureC,
+            float precipitationMm,
+            float precipitationCv) {
+        float heat = smoothstep(16.0f, 36.0f, temperatureC);
+        float dryness = 1.0f - clamp01((precipitationMm - 250.0f) / 1750.0f);
+        float seasonality = clamp01((precipitationCv - 35.0f) / 100.0f);
+        return clamp01(heat * (0.58f + 0.28f * dryness + 0.14f * seasonality));
     }
 
     private static void carveLakes(
             float[] elevation,
-            float[] filledSurface,
             float[] accumulation,
-            short[] sourceBiomes,
             LakeBasinAnalysis basinAnalysis,
             float[] adjusted,
             float[] lake,
@@ -569,31 +812,22 @@ public final class FluvialRiverNetwork {
             BasinStats stats = basinAnalysis.basins().get(outlet);
             if (stats == null || !stats.visible) continue;
 
-            float basinWater = filledSurface[idx] - elevation[idx];
+            float basinWater = stats.waterLevel - elevation[idx];
             if (basinWater < LAKE_MIN_DEPTH_M) continue;
-            short biome = sourceBiomes != null ? sourceBiomes[idx] : TerrainBiomeCatalog.PLAINS;
-            boolean desertCell = isDesert(biome);
-            if (desertCell) {
-                float innerShoreThreshold = Math.max(2.25f, stats.maxDepth * DESERT_LAKE_SHORE_FRACTION);
-                if (basinWater < innerShoreThreshold && !basinAnalysis.outletCorridor()[idx]) continue;
-            }
 
             float flowGate = clamp01(accumulation[idx] / MIN_VISIBLE_FLOW);
             if (!stats.hasOutlet() && flowGate <= 0.05f && basinWater < 3.0f) continue;
             float visibleDepth = basinWater * (0.35f + 0.65f * flowGate);
-            if (desertCell) {
-                visibleDepth *= basinAnalysis.outletCorridor()[idx] ? 0.55f : 0.42f;
-                visibleDepth = Math.max(LAKE_MIN_DEPTH_M, visibleDepth);
-            }
+            visibleDepth = Math.max(LAKE_MIN_DEPTH_M, visibleDepth);
             lake[idx] = Math.max(lake[idx], visibleDepth);
-            waterSurface[idx] = filledSurface[idx];
-            // River stamps may connect to the outlet, but must not replace the stable basin level inside a lake.
+            waterSurface[idx] = stats.waterLevel;
+            // River stamps may connect to a real spillway, but must not replace the stable basin level inside a lake.
             waterSurfacePriority[idx] = 2.0f;
 
             float visibleDepthBlocks = 1.35f + Math.min(MAX_LAKE_DEPTH_BLOCKS - 1.35f,
                     (float) Math.sqrt(Math.max(0.0f, visibleDepth / Math.max(1.0f, pixelSizeM))) * 2.2f);
             float bedDepth = visibleDepthBlocks * Math.max(1.0f, pixelSizeM);
-            adjusted[idx] = Math.min(adjusted[idx], filledSurface[idx] - bedDepth);
+            adjusted[idx] = Math.min(adjusted[idx], stats.waterLevel - bedDepth);
         }
     }
 
@@ -604,7 +838,8 @@ public final class FluvialRiverNetwork {
             float[] filledSurface,
             int[] downstream,
             float[] accumulation,
-            boolean[] visibleChannels,
+            long[] visibleChannels,
+            byte[] strahlerOrder,
             float[] adjusted,
             float[] river,
             float[] waterSurface,
@@ -613,65 +848,91 @@ public final class FluvialRiverNetwork {
             int width,
             float pixelSizeM) {
         int n = height * width;
-        float[] radius = new float[n];
-        float[] depth = new float[n];
-        float[] normalizedFlow = new float[n];
-        float[] centerRow = new float[n];
-        float[] centerCol = new float[n];
+        int activeCount = 0;
+        for (int index = 0; index < n; index++) {
+            if (elevation[index] > SEA_LEVEL_METERS && bitIsSet(visibleChannels, index)) {
+                activeCount++;
+            }
+        }
+        if (activeCount == 0) return;
 
-        for (int idx = 0; idx < n; idx++) {
-            centerRow[idx] = idx / width;
-            centerCol[idx] = idx % width;
-            if (elevation[idx] <= SEA_LEVEL_METERS || !visibleChannels[idx]) continue;
+        int[] activeCells = new int[activeCount];
+        int[] slotByCell = new int[n];
+        int slot = 0;
+        for (int index = 0; index < n; index++) {
+            if (elevation[index] <= SEA_LEVEL_METERS || !bitIsSet(visibleChannels, index)) continue;
+            activeCells[slot] = index;
+            slotByCell[index] = slot + 1;
+            slot++;
+        }
 
-            float flow = accumulation[idx];
-            int down = downstream[idx];
-            float slope = slopeToDownstream(idx, down, filledSurface, width, pixelSizeM);
+        float[] radius = new float[activeCount];
+        float[] depth = new float[activeCount];
+        float[] normalizedFlow = new float[activeCount];
+        float[] centerRow = new float[activeCount];
+        float[] centerCol = new float[activeCount];
+
+        for (slot = 0; slot < activeCount; slot++) {
+            int index = activeCells[slot];
+            centerRow[slot] = index / width;
+            centerCol[slot] = index % width;
+
+            float flow = accumulation[index];
+            int down = downstream[index];
+            float slope = slopeToDownstream(index, down, filledSurface, width, pixelSizeM);
             float normalized = smoothstep(RILL_FLOW, MIN_VISIBLE_FLOW * 18.0f, flow);
-            float highAltitude = smoothstep(650.0f, 2600.0f, elevation[idx]);
+            float highAltitude = smoothstep(650.0f, 2600.0f, elevation[index]);
             float headwater = 1.0f - normalized;
 
             float hydraulicRadius = MIN_CHANNEL_RADIUS_PX
                     + 0.34f * (float) Math.pow(Math.max(1.0f, flow / RILL_FLOW), 0.34)
                     + 0.90f * (float) Math.pow(Math.max(0.0f, flow), 0.28);
             hydraulicRadius *= 1.0f - 0.48f * highAltitude * headwater;
+            int streamRank = Math.max(1, strahlerOrder[index] & 0xFF);
+            hydraulicRadius *= 1.0f + Math.min(0.55f, (streamRank - 1) * 0.11f);
+            // Local tiles carry less in-window catchment area than the former large analysis window. Restore the
+            // broad, navigable river profile while keeping the same discharge ordering and bounded maximum width.
+            hydraulicRadius *= CHANNEL_RADIUS_BOOST;
             float minimumRadius = MIN_CHANNEL_RADIUS_PX + 0.38f * (float) Math.sqrt(normalized);
-            radius[idx] = Math.min(MAX_CHANNEL_RADIUS_PX, Math.max(minimumRadius, hydraulicRadius));
+            radius[slot] = Math.min(MAX_CHANNEL_RADIUS_PX, Math.max(minimumRadius, hydraulicRadius));
 
             float depthBlocks = 1.10f + 4.15f * normalized
                     + 0.55f * clamp01(slope * 240.0f);
-            depth[idx] = Math.min(MAX_CHANNEL_DEPTH_BLOCKS, depthBlocks) * Math.max(1.0f, pixelSizeM);
-            normalizedFlow[idx] = normalized;
+            depth[slot] = Math.min(MAX_CHANNEL_DEPTH_BLOCKS, depthBlocks) * Math.max(1.0f, pixelSizeM);
+            normalizedFlow[slot] = normalized;
         }
 
         CenterlineGeometry geometry = smoothCenterlineGeometry(
-                i0, j0, downstream, accumulation, radius, filledSurface, centerRow, centerCol, height, width, pixelSizeM);
+                i0, j0, downstream, accumulation, radius, filledSurface,
+                activeCells, slotByCell, centerRow, centerCol, height, width, pixelSizeM);
 
-        for (int idx = 0; idx < n; idx++) {
-            if (radius[idx] <= 0.0f) continue;
-            int down = downstream[idx];
-            boolean connectedDownstream = down >= 0 && down < n && radius[down] > 0.0f;
-            float endRow = connectedDownstream ? geometry.row()[down] : geometry.row()[idx];
-            float endCol = connectedDownstream ? geometry.col()[down] : geometry.col()[idx];
-            float endSurface = connectedDownstream ? filledSurface[down] : filledSurface[idx];
-            float endRadius = connectedDownstream ? radius[down] : radius[idx];
-            float endDepth = connectedDownstream ? depth[down] : depth[idx];
-            float endFlow = connectedDownstream ? normalizedFlow[down] : normalizedFlow[idx];
-            stampChannelSegment(
-                    geometry.row()[idx], geometry.col()[idx], endRow, endCol,
-                    geometry.tangentRow()[idx], geometry.tangentCol()[idx],
-                    connectedDownstream ? geometry.tangentRow()[down] : 0.0f,
-                    connectedDownstream ? geometry.tangentCol()[down] : 0.0f,
-                    filledSurface[idx], endSurface,
-                    depth[idx], endDepth, radius[idx], endRadius,
-                    normalizedFlow[idx], endFlow,
-                    adjusted, river, waterSurface, waterSurfacePriority, height, width);
+        ChannelRasterizer rasterizer = new ChannelRasterizer(height, width);
+        for (slot = 0; slot < activeCount; slot++) {
+            int index = activeCells[slot];
+            int down = downstream[index];
+            int downSlot = down >= 0 && down < n ? slotByCell[down] - 1 : -1;
+            boolean connectedDownstream = downSlot >= 0;
+            float endRow = connectedDownstream ? geometry.row()[downSlot] : geometry.row()[slot];
+            float endCol = connectedDownstream ? geometry.col()[downSlot] : geometry.col()[slot];
+            float endSurface = connectedDownstream ? filledSurface[down] : filledSurface[index];
+            float endRadius = connectedDownstream ? radius[downSlot] : radius[slot];
+            float endDepth = connectedDownstream ? depth[downSlot] : depth[slot];
+            float endFlow = connectedDownstream ? normalizedFlow[downSlot] : normalizedFlow[slot];
+            rasterizer.addSegment(
+                    geometry.row()[slot], geometry.col()[slot], endRow, endCol,
+                    geometry.tangentRow()[slot], geometry.tangentCol()[slot],
+                    connectedDownstream ? geometry.tangentRow()[downSlot] : 0.0f,
+                    connectedDownstream ? geometry.tangentCol()[downSlot] : 0.0f,
+                    filledSurface[index], endSurface,
+                    depth[slot], endDepth, radius[slot], endRadius,
+                    normalizedFlow[slot], endFlow);
         }
+        rasterizer.apply(adjusted, river, waterSurface, waterSurfacePriority);
     }
 
     /**
-     * Smooth shared drainage nodes, add a small deterministic low-slope meander, then derive Hermite tangents. Every
-     * tributary still joins the same node, so curves remain continuous through confluences and across tile crops.
+     * Smooth shared drainage nodes, add a small deterministic low-slope meander, then derive Hermite tangents.
+     * Geometry arrays are indexed by active channel slot rather than by every DEM cell.
      */
     private static CenterlineGeometry smoothCenterlineGeometry(
             int i0,
@@ -680,21 +941,24 @@ public final class FluvialRiverNetwork {
             float[] accumulation,
             float[] radius,
             float[] filledSurface,
+            int[] activeCells,
+            int[] slotByCell,
             float[] centerRow,
             float[] centerCol,
             int height,
             int width,
             float pixelSizeM) {
-        int n = height * width;
-        int[] dominantUpstream = new int[n];
+        int activeCount = activeCells.length;
+        int[] dominantUpstream = new int[activeCount];
         Arrays.fill(dominantUpstream, -1);
-        for (int idx = 0; idx < n; idx++) {
-            if (radius[idx] <= 0.0f) continue;
-            int down = downstream[idx];
-            if (down < 0 || down >= n || radius[down] <= 0.0f) continue;
-            int current = dominantUpstream[down];
-            if (current < 0 || accumulation[idx] > accumulation[current]) {
-                dominantUpstream[down] = idx;
+        for (int slot = 0; slot < activeCount; slot++) {
+            int index = activeCells[slot];
+            int down = downstream[index];
+            int downSlot = down >= 0 && down < slotByCell.length ? slotByCell[down] - 1 : -1;
+            if (downSlot < 0) continue;
+            int currentSlot = dominantUpstream[downSlot];
+            if (currentSlot < 0 || accumulation[index] > accumulation[activeCells[currentSlot]]) {
+                dominantUpstream[downSlot] = slot;
             }
         }
 
@@ -703,64 +967,70 @@ public final class FluvialRiverNetwork {
         for (int iteration = 0; iteration < 3; iteration++) {
             float[] sourceRow = centerRow.clone();
             float[] sourceCol = centerCol.clone();
-            for (int idx = 0; idx < n; idx++) {
-                if (radius[idx] <= 0.0f) continue;
-                int up = dominantUpstream[idx];
-                int down = downstream[idx];
-                if (up < 0 || down < 0 || down >= n || radius[down] <= 0.0f) continue;
+            for (int slot = 0; slot < activeCount; slot++) {
+                int index = activeCells[slot];
+                int upSlot = dominantUpstream[slot];
+                int down = downstream[index];
+                int downSlot = down >= 0 && down < slotByCell.length ? slotByCell[down] - 1 : -1;
+                if (upSlot < 0 || downSlot < 0) continue;
 
-                float row = sourceRow[idx] * 0.38f + sourceRow[up] * 0.31f + sourceRow[down] * 0.31f;
-                float col = sourceCol[idx] * 0.38f + sourceCol[up] * 0.31f + sourceCol[down] * 0.31f;
+                float row = sourceRow[slot] * 0.38f
+                        + sourceRow[upSlot] * 0.31f + sourceRow[downSlot] * 0.31f;
+                float col = sourceCol[slot] * 0.38f
+                        + sourceCol[upSlot] * 0.31f + sourceCol[downSlot] * 0.31f;
                 setClampedCenter(
-                        centerRow, centerCol, idx,
-                        originalRow[idx], originalCol[idx], row, col,
+                        centerRow, centerCol, slot,
+                        originalRow[slot], originalCol[slot], row, col,
                         MAX_CENTERLINE_DISPLACEMENT_PX, height, width);
             }
         }
 
-        for (int idx = 0; idx < n; idx++) {
-            if (radius[idx] <= 0.0f) continue;
-            int down = downstream[idx];
-            if (down < 0 || down >= n || radius[down] <= 0.0f) continue;
-            float dr = centerRow[down] - centerRow[idx];
-            float dc = centerCol[down] - centerCol[idx];
+        for (int slot = 0; slot < activeCount; slot++) {
+            int index = activeCells[slot];
+            int down = downstream[index];
+            int downSlot = down >= 0 && down < slotByCell.length ? slotByCell[down] - 1 : -1;
+            if (downSlot < 0) continue;
+            float dr = centerRow[downSlot] - centerRow[slot];
+            float dc = centerCol[downSlot] - centerCol[slot];
             float length = (float) Math.sqrt(dr * dr + dc * dc);
             if (length < EPS) continue;
 
             float slope = Math.max(0.0f,
-                    (filledSurface[idx] - filledSurface[down]) / (length * Math.max(1.0f, pixelSizeM)));
+                    (filledSurface[index] - filledSurface[down])
+                            / (length * Math.max(1.0f, pixelSizeM)));
             float meanderAmplitude = 0.34f * (1.0f - smoothstep(0.0008f, 0.018f, slope));
-            meanderAmplitude *= 0.45f + 0.55f * (1.0f - clamp01(accumulation[idx] / 8.0f));
-            float noise = smoothValueNoise(i0 + centerRow[idx], j0 + centerCol[idx], 10.0f);
+            meanderAmplitude *= 0.45f + 0.55f * (1.0f - clamp01(accumulation[index] / 8.0f));
+            float noise = smoothValueNoise(i0 + centerRow[slot], j0 + centerCol[slot], 10.0f);
             float perpendicularRow = -dc / length;
             float perpendicularCol = dr / length;
-            float row = centerRow[idx] + perpendicularRow * noise * meanderAmplitude;
-            float col = centerCol[idx] + perpendicularCol * noise * meanderAmplitude;
+            float row = centerRow[slot] + perpendicularRow * noise * meanderAmplitude;
+            float col = centerCol[slot] + perpendicularCol * noise * meanderAmplitude;
             setClampedCenter(
-                    centerRow, centerCol, idx,
-                    originalRow[idx], originalCol[idx], row, col,
+                    centerRow, centerCol, slot,
+                    originalRow[slot], originalCol[slot], row, col,
                     MAX_CENTERLINE_DISPLACEMENT_PX, height, width);
         }
 
-        float[] tangentRow = new float[n];
-        float[] tangentCol = new float[n];
-        for (int idx = 0; idx < n; idx++) {
-            if (radius[idx] <= 0.0f) continue;
-            int up = dominantUpstream[idx];
-            int down = downstream[idx];
-            boolean hasUp = up >= 0 && radius[up] > 0.0f;
-            boolean hasDown = down >= 0 && down < n && radius[down] > 0.0f;
+        float[] tangentRow = new float[activeCount];
+        float[] tangentCol = new float[activeCount];
+        for (int slot = 0; slot < activeCount; slot++) {
+            int index = activeCells[slot];
+            int upSlot = dominantUpstream[slot];
+            int down = downstream[index];
+            int downSlot = down >= 0 && down < slotByCell.length ? slotByCell[down] - 1 : -1;
+            boolean hasUp = upSlot >= 0;
+            boolean hasDown = downSlot >= 0;
             if (hasUp && hasDown) {
-                tangentRow[idx] = (centerRow[down] - centerRow[up]) * 0.50f;
-                tangentCol[idx] = (centerCol[down] - centerCol[up]) * 0.50f;
+                tangentRow[slot] = (centerRow[downSlot] - centerRow[upSlot]) * 0.50f;
+                tangentCol[slot] = (centerCol[downSlot] - centerCol[upSlot]) * 0.50f;
             } else if (hasDown) {
-                tangentRow[idx] = centerRow[down] - centerRow[idx];
-                tangentCol[idx] = centerCol[down] - centerCol[idx];
+                tangentRow[slot] = centerRow[downSlot] - centerRow[slot];
+                tangentCol[slot] = centerCol[downSlot] - centerCol[slot];
             } else if (hasUp) {
-                tangentRow[idx] = centerRow[idx] - centerRow[up];
-                tangentCol[idx] = centerCol[idx] - centerCol[up];
+                tangentRow[slot] = centerRow[slot] - centerRow[upSlot];
+                tangentCol[slot] = centerCol[slot] - centerCol[upSlot];
             }
-            clampVectorLength(tangentRow, tangentCol, idx, 1.35f);
+            clampVectorLength(tangentRow, tangentCol, slot, 1.35f);
         }
         return new CenterlineGeometry(centerRow, centerCol, tangentRow, tangentCol);
     }
@@ -837,92 +1107,255 @@ public final class FluvialRiverNetwork {
         return Math.max(0.00005f, (filledSurface[idx] - filledSurface[down]) / dist);
     }
 
-    private static void stampChannelSegment(
-            float startRow,
-            float startCol,
-            float endRow,
-            float endCol,
-            float startTangentRow,
-            float startTangentCol,
-            float endTangentRow,
-            float endTangentCol,
-            float startSurface,
-            float endSurface,
-            float startDepthM,
-            float endDepthM,
-            float startRadiusPx,
-            float endRadiusPx,
-            float startNormalizedFlow,
-            float endNormalizedFlow,
-            float[] adjusted,
-            float[] river,
-            float[] waterSurface,
-            float[] waterSurfacePriority,
-            int height,
-            int width) {
-        float dr = endRow - startRow;
-        float dc = endCol - startCol;
-        float distance = (float) Math.sqrt(dr * dr + dc * dc);
-        int samples = Math.max(1, (int) Math.ceil(distance / CHANNEL_SAMPLE_STEP_PX));
-        for (int sample = 0; sample <= samples; sample++) {
-            float t = sample / (float) samples;
-            float t2 = t * t;
-            float t3 = t2 * t;
-            float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
-            float h10 = t3 - 2.0f * t2 + t;
-            float h01 = -2.0f * t3 + 3.0f * t2;
-            float h11 = t3 - t2;
-            float row = h00 * startRow + h10 * startTangentRow + h01 * endRow + h11 * endTangentRow;
-            float col = h00 * startCol + h10 * startTangentCol + h01 * endCol + h11 * endTangentCol;
-            stampChannel(
-                    row,
-                    col,
-                    startSurface + (endSurface - startSurface) * t,
-                    startDepthM + (endDepthM - startDepthM) * t,
-                    startRadiusPx + (endRadiusPx - startRadiusPx) * t,
-                    startNormalizedFlow + (endNormalizedFlow - startNormalizedFlow) * t,
-                    adjusted, river, waterSurface, waterSurfacePriority, height, width);
+    private static final class ChannelRasterizer {
+        private final int height;
+        private final int width;
+        private final int cells;
+        private final int[] sourceByCell;
+        private float[] seedRow = new float[1024];
+        private float[] seedCol = new float[1024];
+        private float[] seedSurface = new float[1024];
+        private float[] seedDepth = new float[1024];
+        private float[] seedRadius = new float[1024];
+        private float[] seedFlow = new float[1024];
+        private int seedCount;
+
+        ChannelRasterizer(int height, int width) {
+            this.height = height;
+            this.width = width;
+            this.cells = Math.multiplyExact(height, width);
+            this.sourceByCell = new int[cells];
+            Arrays.fill(sourceByCell, -1);
+        }
+
+        void addSegment(
+                float startRow,
+                float startCol,
+                float endRow,
+                float endCol,
+                float startTangentRow,
+                float startTangentCol,
+                float endTangentRow,
+                float endTangentCol,
+                float startSurface,
+                float endSurface,
+                float startDepthM,
+                float endDepthM,
+                float startRadiusPx,
+                float endRadiusPx,
+                float startNormalizedFlow,
+                float endNormalizedFlow) {
+            float dr = endRow - startRow;
+            float dc = endCol - startCol;
+            float distance = (float) Math.sqrt(dr * dr + dc * dc);
+            int samples = Math.max(1, (int) Math.ceil(distance / CHANNEL_SAMPLE_STEP_PX));
+            for (int sample = 0; sample <= samples; sample++) {
+                float t = sample / (float) samples;
+                float t2 = t * t;
+                float t3 = t2 * t;
+                float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
+                float h10 = t3 - 2.0f * t2 + t;
+                float h01 = -2.0f * t3 + 3.0f * t2;
+                float h11 = t3 - t2;
+                float row = h00 * startRow + h10 * startTangentRow + h01 * endRow + h11 * endTangentRow;
+                float col = h00 * startCol + h10 * startTangentCol + h01 * endCol + h11 * endTangentCol;
+                addSeed(
+                        row, col,
+                        startSurface + (endSurface - startSurface) * t,
+                        startDepthM + (endDepthM - startDepthM) * t,
+                        startRadiusPx + (endRadiusPx - startRadiusPx) * t,
+                        startNormalizedFlow + (endNormalizedFlow - startNormalizedFlow) * t);
+            }
+        }
+
+        private void addSeed(
+                float row,
+                float col,
+                float surface,
+                float depth,
+                float radius,
+                float flow) {
+            int cellRow = Math.max(0, Math.min(height - 1, Math.round(row)));
+            int cellCol = Math.max(0, Math.min(width - 1, Math.round(col)));
+            int cell = cellRow * width + cellCol;
+            int existing = sourceByCell[cell];
+            float score = radius * (0.25f + flow);
+            if (existing >= 0) {
+                float existingScore = seedRadius[existing] * (0.25f + seedFlow[existing]);
+                if (score <= existingScore) return;
+                seedRow[existing] = row;
+                seedCol[existing] = col;
+                seedSurface[existing] = surface;
+                seedDepth[existing] = depth;
+                seedRadius[existing] = radius;
+                seedFlow[existing] = flow;
+                return;
+            }
+            ensureSeedCapacity(seedCount + 1);
+            int slot = seedCount++;
+            sourceByCell[cell] = slot;
+            seedRow[slot] = row;
+            seedCol[slot] = col;
+            seedSurface[slot] = surface;
+            seedDepth[slot] = depth;
+            seedRadius[slot] = radius;
+            seedFlow[slot] = flow;
+        }
+
+        void apply(
+                float[] adjusted,
+                float[] river,
+                float[] waterSurface,
+                float[] waterSurfacePriority) {
+            if (seedCount == 0) return;
+            float[] cost = new float[cells];
+            Arrays.fill(cost, Float.POSITIVE_INFINITY);
+            VariableRadiusQueue queue = new VariableRadiusQueue(cells, cost);
+            for (int cell = 0; cell < cells; cell++) {
+                int source = sourceByCell[cell];
+                if (source < 0) continue;
+                int row = cell / width;
+                int col = cell - row * width;
+                float dr = row - seedRow[source];
+                float dc = col - seedCol[source];
+                cost[cell] = (float) Math.sqrt(dr * dr + dc * dc)
+                        / Math.max(0.5f, seedRadius[source]);
+                queue.offerOrDecrease(cell);
+            }
+
+            while (!queue.isEmpty()) {
+                int cell = queue.removeMin();
+                int source = sourceByCell[cell];
+                float radius = Math.max(0.5f, seedRadius[source]);
+                float maximumCost = 1.0f + 0.5f / radius;
+                if (cost[cell] > maximumCost + EPS) continue;
+                int row = cell / width;
+                int col = cell - row * width;
+                for (int direction = 0; direction < DR.length; direction++) {
+                    int nr = row + DR[direction];
+                    int nc = col + DC[direction];
+                    if (nr < 0 || nr >= height || nc < 0 || nc >= width) continue;
+                    int neighbour = nr * width + nc;
+                    float candidate = cost[cell] + DIST[direction] / radius;
+                    int currentSource = sourceByCell[neighbour];
+                    if (candidate + EPS < cost[neighbour]
+                            || (Math.abs(candidate - cost[neighbour]) <= EPS
+                            && (currentSource < 0 || source < currentSource))) {
+                        cost[neighbour] = candidate;
+                        sourceByCell[neighbour] = source;
+                        queue.offerOrDecrease(neighbour);
+                    }
+                }
+            }
+
+            for (int cell = 0; cell < cells; cell++) {
+                int source = sourceByCell[cell];
+                if (source < 0) continue;
+                float radius = Math.max(0.5f, seedRadius[source]);
+                float normalizedDistance = cost[cell];
+                if (normalizedDistance > 1.0f + 0.5f / radius) continue;
+                float x = clamp01(1.0f - normalizedDistance * radius / (radius + 0.35f));
+                float crossSection = smoothUnit(x);
+                if (crossSection <= EPS) continue;
+                float targetBed = seedSurface[source] - seedDepth[source];
+                float bedBlend = smoothUnit(crossSection);
+                float localBed = adjusted[cell] + (targetBed - adjusted[cell]) * bedBlend;
+                adjusted[cell] = Math.min(adjusted[cell], localBed);
+                float centreWaterLoad = 0.08f + 0.92f * seedFlow[source];
+                river[cell] = Math.max(river[cell], centreWaterLoad * crossSection);
+                if (crossSection > waterSurfacePriority[cell]) {
+                    waterSurface[cell] = seedSurface[source];
+                    waterSurfacePriority[cell] = crossSection;
+                }
+            }
+        }
+
+        private void ensureSeedCapacity(int required) {
+            if (required <= seedRadius.length) return;
+            int size = Math.max(required, seedRadius.length + (seedRadius.length >>> 1));
+            seedRow = Arrays.copyOf(seedRow, size);
+            seedCol = Arrays.copyOf(seedCol, size);
+            seedSurface = Arrays.copyOf(seedSurface, size);
+            seedDepth = Arrays.copyOf(seedDepth, size);
+            seedRadius = Arrays.copyOf(seedRadius, size);
+            seedFlow = Arrays.copyOf(seedFlow, size);
         }
     }
 
-    private static void stampChannel(
-            float centerRow,
-            float centerCol,
-            float surface,
-            float depthM,
-            float radiusPx,
-            float normalizedFlow,
-            float[] adjusted,
-            float[] river,
-            float[] waterSurface,
-            float[] waterSurfacePriority,
-            int height,
-            int width) {
-        int cr = Math.round(centerRow);
-        int cc = Math.round(centerCol);
-        int rRadius = Math.max(1, (int) Math.ceil(radiusPx));
-        float targetBed = surface - depthM;
-        for (int r = Math.max(0, cr - rRadius); r <= Math.min(height - 1, cr + rRadius); r++) {
-            for (int c = Math.max(0, cc - rRadius); c <= Math.min(width - 1, cc + rRadius); c++) {
-                float rowDistance = r - centerRow;
-                float colDistance = c - centerCol;
-                float d = (float) Math.sqrt(rowDistance * rowDistance + colDistance * colDistance);
-                if (d > radiusPx + 0.5f) continue;
-                int idx = r * width + c;
-                float x = clamp01(1.0f - d / Math.max(0.5f, radiusPx + 0.35f));
-                float crossSection = smoothUnit(x);
-                if (crossSection <= EPS) continue;
-                float bedBlend = smoothUnit(crossSection);
-                float localBed = adjusted[idx] + (targetBed - adjusted[idx]) * bedBlend;
-                adjusted[idx] = Math.min(adjusted[idx], localBed);
-                float centreWaterLoad = 0.08f + 0.92f * normalizedFlow;
-                river[idx] = Math.max(river[idx], centreWaterLoad * crossSection);
-                // The closest centre-line owns the local surface. Lake cells retain priority 2.
-                if (crossSection > waterSurfacePriority[idx]) {
-                    waterSurface[idx] = surface;
-                    waterSurfacePriority[idx] = crossSection;
-                }
+    private static final class VariableRadiusQueue {
+        private final int[] heap;
+        private final int[] position;
+        private final float[] priorities;
+        private int size;
+
+        VariableRadiusQueue(int cells, float[] priorities) {
+            this.heap = new int[cells];
+            this.position = new int[cells];
+            Arrays.fill(position, -1);
+            this.priorities = priorities;
+        }
+
+        boolean isEmpty() {
+            return size == 0;
+        }
+
+        void offerOrDecrease(int value) {
+            int current = position[value];
+            if (current == -2) return;
+            if (current < 0) {
+                current = size++;
+                heap[current] = value;
+                position[value] = current;
             }
+            bubbleUp(current);
+        }
+
+        int removeMin() {
+            int result = heap[0];
+            position[result] = -2;
+            int replacement = heap[--size];
+            if (size > 0) {
+                heap[0] = replacement;
+                position[replacement] = 0;
+                bubbleDown(0);
+            }
+            return result;
+        }
+
+        private void bubbleUp(int start) {
+            int positionIndex = start;
+            int value = heap[positionIndex];
+            while (positionIndex > 0) {
+                int parent = (positionIndex - 1) >>> 1;
+                if (compare(heap[parent], value) <= 0) break;
+                heap[positionIndex] = heap[parent];
+                position[heap[positionIndex]] = positionIndex;
+                positionIndex = parent;
+            }
+            heap[positionIndex] = value;
+            position[value] = positionIndex;
+        }
+
+        private void bubbleDown(int start) {
+            int positionIndex = start;
+            int value = heap[positionIndex];
+            while (true) {
+                int left = positionIndex * 2 + 1;
+                if (left >= size) break;
+                int right = left + 1;
+                int child = right < size && compare(heap[right], heap[left]) < 0 ? right : left;
+                if (compare(value, heap[child]) <= 0) break;
+                heap[positionIndex] = heap[child];
+                position[heap[positionIndex]] = positionIndex;
+                positionIndex = child;
+            }
+            heap[positionIndex] = value;
+            position[value] = positionIndex;
+        }
+
+        private int compare(int first, int second) {
+            int byPriority = Float.compare(priorities[first], priorities[second]);
+            return byPriority != 0 ? byPriority : Integer.compare(first, second);
         }
     }
 
@@ -953,6 +1386,32 @@ public final class FluvialRiverNetwork {
                 }
             }
         }
+    }
+
+    private static byte quantizeUnit(float value) {
+        return (byte) Math.round(clamp01(value) * 255.0f);
+    }
+
+    private static float decodeUnit(byte value) {
+        return (value & 0xFF) / 255.0f;
+    }
+
+    private static long[] newBitSet(int size) {
+        return new long[(size + Long.SIZE - 1) >>> 6];
+    }
+
+    private static boolean bitIsSet(long[] bits, int index) {
+        return (bits[index >>> 6] & (1L << (index & 63))) != 0L;
+    }
+
+    private static void bitSet(long[] bits, int index) {
+        bits[index >>> 6] |= 1L << (index & 63);
+    }
+
+    private static float clamp(float minimum, float maximum, float value) {
+        if (value < minimum) return minimum;
+        if (value > maximum) return maximum;
+        return value;
     }
 
     private static float clamp01(float v) {
@@ -1039,40 +1498,91 @@ public final class FluvialRiverNetwork {
     private static final class BasinStats {
         private final int outlet;
         private int cellCount;
-        private int desertCells;
+        private int wetlandCells;
         private float maxDepth;
         private float maxAccumulation;
-        private int dominantCell = -1;
+        private float spillLevel = Float.NEGATIVE_INFINITY;
+        private float temperatureSum;
+        private float precipitationSum;
+        private float precipitationCvSum;
+        private float retainedRunoff;
+        private float retainedEligibleRunoff;
+        private float waterLevel;
         private boolean visible;
+        private boolean reachesSpillway;
 
         BasinStats(int outlet) {
             this.outlet = outlet;
         }
 
-        void observe(int index, float depth, float accumulation, short biome) {
+        void observe(
+                float filledSurface,
+                float depth,
+                float accumulation,
+                float sourceEligibleAccumulation,
+                float temperature,
+                float precipitation,
+                float precipitationCv,
+                byte hydrologyClass) {
             cellCount++;
-            if (isDesert(biome)) desertCells++;
+            if (hydrologyClass == HYDROLOGY_CLASS_WETLAND) wetlandCells++;
             maxDepth = Math.max(maxDepth, depth);
-            if (dominantCell < 0 || accumulation > maxAccumulation) {
-                maxAccumulation = accumulation;
-                dominantCell = index;
-            }
+            maxAccumulation = Math.max(maxAccumulation, accumulation);
+            spillLevel = Math.max(spillLevel, filledSurface);
+            temperatureSum += temperature;
+            precipitationSum += Math.max(0.0f, precipitation);
+            precipitationCvSum += Math.max(0.0f, precipitationCv);
+            retainedRunoff = Math.max(retainedRunoff, Math.max(0.0f, accumulation));
+            retainedEligibleRunoff = Math.max(
+                    retainedEligibleRunoff,
+                    Math.max(0.0f, sourceEligibleAccumulation));
         }
 
         void finish() {
-            float desertFraction = cellCount > 0 ? desertCells / (float) cellCount : 0.0f;
-            boolean desertDominated = desertFraction >= 0.50f;
-            if (desertDominated) {
-                visible = cellCount >= DESERT_LARGE_LAKE_MIN_CELLS
-                        && maxDepth >= DESERT_LARGE_LAKE_MIN_DEPTH_M
-                        && maxAccumulation >= DESERT_LARGE_LAKE_MIN_FLOW;
+            if (cellCount <= 0 || !Float.isFinite(spillLevel)) return;
+            float inverseCount = 1.0f / cellCount;
+            float meanTemperature = temperatureSum * inverseCount;
+            float meanPrecipitation = precipitationSum * inverseCount;
+            float meanPrecipitationCv = precipitationCvSum * inverseCount;
+            float wetlandFraction = wetlandCells * inverseCount;
+
+            float precipitationSupply = clamp01((meanPrecipitation - 250.0f) / 1150.0f);
+            float catchmentScale = MIN_VISIBLE_FLOW * Math.max(1.0f, (float) Math.sqrt(cellCount));
+            float inflowSupply = clamp01(maxAccumulation / Math.max(0.02f, catchmentScale));
+            float supply = 0.55f * precipitationSupply + 0.45f * inflowSupply
+                    + 0.12f * wetlandFraction;
+
+            float loss = warmClimateLakeEvaporationLoss(
+                    meanTemperature, meanPrecipitation, meanPrecipitationCv);
+            float balance = supply - loss;
+
+            reachesSpillway = hasOutlet() && balance >= MIN_SPILLING_LAKE_BALANCE;
+            if (reachesSpillway) {
+                waterLevel = spillLevel;
             } else {
-                visible = cellCount >= 2 || maxDepth >= 1.25f || maxAccumulation >= MIN_VISIBLE_FLOW;
+                float retainedFraction = clamp(
+                        MIN_RETAINED_LAKE_FRACTION,
+                        0.94f,
+                        0.52f + balance * 0.72f);
+                float dropFraction = Math.min(
+                        MAX_ENDORHEIC_LEVEL_DROP_FRACTION,
+                        1.0f - retainedFraction);
+                waterLevel = spillLevel - maxDepth * dropFraction;
             }
+
+            float remainingDepth = maxDepth - Math.max(0.0f, spillLevel - waterLevel);
+            visible = remainingDepth >= LAKE_MIN_DEPTH_M
+                    && (cellCount >= MIN_LAKE_CELLS
+                    || remainingDepth >= 1.25f
+                    || maxAccumulation >= MIN_VISIBLE_FLOW);
         }
 
         boolean hasOutlet() {
             return outlet >= 0;
+        }
+
+        boolean reachesSpillway() {
+            return reachesSpillway && hasOutlet();
         }
     }
 
@@ -1082,9 +1592,7 @@ public final class FluvialRiverNetwork {
 
     private record LakeBasinAnalysis(
             int[] outletByCell,
-            Map<Integer, BasinStats> basins,
-            boolean[] forcedOutletStarts,
-            boolean[] outletCorridor) {}
+            Map<Integer, BasinStats> basins) {}
 
     private record CenterlineGeometry(
             float[] row,
