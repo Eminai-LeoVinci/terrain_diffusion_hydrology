@@ -2,8 +2,25 @@
   "generator.terrain-diffusion-mc.terrain_diffusion": "Terrain Diffusion",
   "terrain-diffusion-mc.world_settings.title": "Terrain Settings",
   "terrain-diffusion-mc.world_settings.open_button": "Terrain Settings",
+  "terrain-diffusion-mc.world_settings.profile_hint": "Choose a preset, then fine-tune any value below. Hydrology geometry stays continuity-safe.",
+  "terrain-diffusion-mc.world_settings.profile.slow": "Performance profile: Slow PC",
+  "terrain-diffusion-mc.world_settings.profile.balanced": "Performance profile: Balanced PC",
+  "terrain-diffusion-mc.world_settings.profile.fast": "Performance profile: Fast PC",
+  "terrain-diffusion-mc.world_settings.profile.custom": "Performance profile: Custom",
   "terrain-diffusion-mc.world_settings.scale": "World Scale",
   "terrain-diffusion-mc.world_settings.world_scale_description": "Set World Scale for this world.",
-  "terrain-diffusion-mc.world_settings.scale_error": "Scale must be an integer >= 1"
+  "terrain-diffusion-mc.world_settings.scale_error": "Scale must be an integer >= 1",
+  "terrain-diffusion-mc.world_settings.device": "Device",
+  "terrain-diffusion-mc.world_settings.session": "Session",
+  "terrain-diffusion-mc.world_settings.decoder_batch": "Decoder batch",
+  "terrain-diffusion-mc.world_settings.tile_size": "Tile size",
+  "terrain-diffusion-mc.world_settings.terrain_cache": "Terrain MiB",
+  "terrain-diffusion-mc.world_settings.terrain_entries": "Terrain entries",
+  "terrain-diffusion-mc.world_settings.tensor_cache": "Tensor MiB",
+  "terrain-diffusion-mc.world_settings.hydrology_workers": "Hydro workers",
+  "terrain-diffusion-mc.world_settings.hydrology_active": "Hydro active",
+  "terrain-diffusion-mc.world_settings.hydrology_cache": "Hydro MiB",
+  "terrain-diffusion-mc.world_settings.hydrology_entries": "Hydro entries",
+  "terrain-diffusion-mc.world_settings.disk_cache": "Disk MiB",
+  "terrain-diffusion-mc.world_settings.save_error": "Could not save terrain settings"
 }
-
