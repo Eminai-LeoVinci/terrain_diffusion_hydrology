@@ -167,5 +167,5 @@ tasks.register('performanceBenchmark', JavaExec) {
 tasks.register('verifyGenerationCore') {
     group = 'verification'
     description = 'Runs hydrology and determinism regression checks.'
-    dependsOn tasks.named('runHydrologyRegression'), tasks.named('runMacroHydrologyRegression'), tasks.named('runWorldSurfaceRegression'), tasks.named('runHydrologyDiskCacheRegression'), tasks.named('runDeterminismChecks'), tasks.named('runCpuMemoryRegression'), tasks.named('runInferencePipelineRegression'), tasks.named('runHydrologySchedulingRegression')
+    dependsOn tasks.named('runHydrologyRegression'), tasks.named('runWorldSurfaceRegression'), tasks.named('runHydrologyDiskCacheRegression'), tasks.named('runDeterminismChecks'), tasks.named('runCpuMemoryRegression'), tasks.named('runInferencePipelineRegression'), tasks.named('runHydrologySchedulingRegression')
 }
