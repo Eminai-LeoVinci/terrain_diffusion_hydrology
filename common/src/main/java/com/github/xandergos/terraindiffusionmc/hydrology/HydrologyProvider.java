@@ -77,7 +77,7 @@ public final class HydrologyProvider {
         HydrologyTile generate(int coreI0, int coreJ0, int coreSize, int halo);
     }
 
-    private record TileKey(long seed, int tileI, int tileJ, int algorithmVersion) {}
+    private record TileKey(long seed, int tileI, int tileJ, int algorithmVersion, String tuningFingerprint) {}
 
     private final TileGenerator generator;
     /** Tile and halo sizes are expressed in native model pixels, never Minecraft blocks. */
@@ -152,7 +152,8 @@ public final class HydrologyProvider {
 
     private static Path defaultDiskCacheRoot(String namespace, int tileSize, int halo) {
         String fingerprint = ModelAssetManager.modelFingerprint()
-                + "-a" + ALGORITHM_VERSION + "-t" + tileSize + "-h" + halo;
+                + "-a" + ALGORITHM_VERSION + "-t" + tileSize + "-h" + halo
+                + TerrainDiffusionConfig.hydrologyTuning().fingerprint();
         return defaultDiskCacheNamespaceRoot(namespace).resolve(fingerprint);
     }
 
@@ -161,7 +162,8 @@ public final class HydrologyProvider {
         return ModelAssetManager.modelFingerprint()
                 + "-a" + ALGORITHM_VERSION
                 + "-t" + TerrainDiffusionConfig.hydrologyTileSize()
-                + "-h" + TerrainDiffusionConfig.hydrologyAnalysisHalo();
+                + "-h" + TerrainDiffusionConfig.hydrologyAnalysisHalo()
+                + TerrainDiffusionConfig.hydrologyTuning().fingerprint();
     }
 
     /** Rebuilds the CPU hydrology worker pool after a hardware profile change. */
@@ -350,7 +352,8 @@ public final class HydrologyProvider {
     }
 
     private CompletableFuture<HydrologyTile> getTileAsync(long seed, int tileI, int tileJ) {
-        TileKey key = new TileKey(seed, tileI, tileJ, ALGORITHM_VERSION);
+        TileKey key = new TileKey(seed, tileI, tileJ, ALGORITHM_VERSION,
+                TerrainDiffusionConfig.hydrologyTuning().fingerprint());
         synchronized (this) {
             HydrologyTile cached = cache.get(key);
             if (cached != null) {

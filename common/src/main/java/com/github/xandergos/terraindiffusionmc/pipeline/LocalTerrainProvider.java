@@ -576,8 +576,9 @@ public final class LocalTerrainProvider {
                 analysisWidth,
                 nativeResolution);
         FluvialRiverNetwork.RiverResult padded = FluvialRiverNetwork.buildWithClasses(
-                analysisI0, analysisJ0, elevation, climate, hydrologyClasses,
-                analysisHeight, analysisWidth, nativeResolution);
+                analysisI0, analysisJ0, elevation, climate, hydrologyClasses, null,
+                analysisHeight, analysisWidth, nativeResolution,
+                TerrainDiffusionConfig.hydrologyTuning());
         float[] coreElevation = padded.cropAdjustedElevation(halo, halo, coreSize, coreSize);
         float[] coreClimate = cropClimate(climate, analysisHeight, analysisWidth,
                 halo, halo, coreSize, coreSize);

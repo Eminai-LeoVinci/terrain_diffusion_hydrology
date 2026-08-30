@@ -1,6 +1,7 @@
 package com.github.xandergos.terraindiffusionmc.hydrology;
 
 import com.github.xandergos.terraindiffusionmc.biome.TerrainBiomeCatalog;
+import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig.HydrologyTuning;
 import com.github.xandergos.terraindiffusionmc.performance.PerformanceStage;
 import com.github.xandergos.terraindiffusionmc.performance.PerformanceTelemetry;
 
@@ -22,30 +23,24 @@ public final class FluvialRiverNetwork {
     public static final byte HYDROLOGY_CLASS_WETLAND = 2;
     public static final byte HYDROLOGY_CLASS_DESERT = 3;
 
+    // Model shape now lives in HydrologyTuning and is passed into the builder. What remains here is
+    // structural: values the tile format or the numerics depend on, which must not vary per world.
     private static final float SEA_LEVEL_METERS = 0.0f;
-    private static final float MIN_VISIBLE_FLOW = 0.18f;
-    private static final float RILL_FLOW = 0.08f;
-    private static final float FLATLAND_START_FLOW = 2.80f;
-    private static final float FLAT_RELIEF_METERS = 10.0f;
-    private static final float HIGH_RELIEF_METERS = 72.0f;
     private static final int FLATLAND_MIN_UPSTREAM_LENGTH_PX = 30;
     private static final int FLAT_HEADWATER_SPACING_MIN_PX = 8;
     private static final int FLAT_HEADWATER_SPACING_MAX_PX = 18;
 
+    /**
+     * Lake/river discriminator for the packed water field. This is part of the on-disk tile format, not a
+     * tuning knob: {@link #encodeWaterField} classifies a column by it and the decoder only reads the
+     * resulting high bit. {@code HydrologyTuning.lakeMinDepthMeters} is floored at this value so generation
+     * can be stricter than the format but never looser.
+     */
     private static final float LAKE_MIN_DEPTH_M = 0.75f;
     private static final float LAKE_LEVEL_EPSILON_M = 0.10f;
     private static final int MIN_LAKE_CELLS = 2;
-    private static final float MIN_SPILLING_LAKE_BALANCE = 0.20f;
-    private static final float MIN_RETAINED_LAKE_FRACTION = 0.10f;
-    private static final float MAX_ENDORHEIC_LEVEL_DROP_FRACTION = 0.92f;
-    private static final float MAX_LAKE_DEPTH_BLOCKS = 8.0f;
 
-    private static final float MIN_CHANNEL_RADIUS_PX = 0.30f;
-    private static final float CHANNEL_RADIUS_BOOST = 1.22f;
-    private static final float MAX_CHANNEL_RADIUS_PX = 8.0f;
-    private static final float MAX_CHANNEL_DEPTH_BLOCKS = 6.0f;
     private static final float CHANNEL_SAMPLE_STEP_PX = 0.20f;
-    private static final float MAX_CENTERLINE_DISPLACEMENT_PX = 0.48f;
     private static final float EPS = 1e-5f;
 
     private static final int[] DR = {-1,-1,-1, 0,0, 1,1,1};
@@ -119,6 +114,25 @@ public final class FluvialRiverNetwork {
             int height,
             int width,
             float pixelSizeM) {
+        return buildWithClasses(i0, j0, elevation, climate, hydrologyClasses, externalRunoff,
+                height, width, pixelSizeM, HydrologyTuning.DEFAULTS);
+    }
+
+    /**
+     * Terminal entry point. The tuning is passed explicitly rather than read from global configuration so
+     * that a given set of inputs always produces the same network, regardless of the ambient config.
+     */
+    public static RiverResult buildWithClasses(
+            int i0,
+            int j0,
+            float[] elevation,
+            float[] climate,
+            byte[] hydrologyClasses,
+            float[] externalRunoff,
+            int height,
+            int width,
+            float pixelSizeM,
+            HydrologyTuning tuning) {
         int n = height * width;
         if (elevation.length != n) {
             throw new IllegalArgumentException("elevation length does not match grid shape");
@@ -157,7 +171,7 @@ public final class FluvialRiverNetwork {
         try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.BASINS)) {
             basins = analyzeLakeBasins(
                     elevation, flood.filledSurface, basinDownstream, flood.order, flood.orderSize,
-                    runoff.total(), runoff.sourceEligible(), climate, hydrologyClasses, height, width);
+                    runoff.total(), runoff.sourceEligible(), climate, hydrologyClasses, height, width, tuning);
             retainEndorheicRunoff(runoff, basins, flood.downstream);
         }
         long[] visibleChannels;
@@ -165,7 +179,7 @@ public final class FluvialRiverNetwork {
             visibleChannels = selectVisibleChannels(
                     elevation, flood.downstream, flood.order, flood.orderSize,
                     runoff.total(), runoff.sourceEligible(), hydrologyClasses, externalRunoff,
-                    height, width);
+                    height, width, tuning);
         }
 
         byte[] strahlerOrder = computeStrahlerOrder(
@@ -180,13 +194,13 @@ public final class FluvialRiverNetwork {
 
         try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.BASINS)) {
             carveLakes(elevation, runoff.total(), basins,
-                    adjustedElevation, lake, waterSurface, waterSurfacePriority, height, width, pixelSizeM);
+                    adjustedElevation, lake, waterSurface, waterSurfacePriority, height, width, pixelSizeM, tuning);
         }
         try (PerformanceTelemetry.Scope ignored = PerformanceTelemetry.stage(PerformanceStage.CHANNELS)) {
             carveChannels(
                     i0, j0, elevation, flood.filledSurface, flood.downstream, runoff.total(), visibleChannels,
                     strahlerOrder, adjustedElevation, river, waterSurface, waterSurfacePriority,
-                    height, width, pixelSizeM);
+                    height, width, pixelSizeM, tuning);
             softenChannelBanks(adjustedElevation, river, height, width);
         }
 
@@ -447,7 +461,8 @@ public final class FluvialRiverNetwork {
             float[] climate,
             byte[] hydrologyClasses,
             int height,
-            int width) {
+            int width,
+            HydrologyTuning tuning) {
         int n = height * width;
         int[] outletByCell = new int[n];
         Arrays.fill(outletByCell, Integer.MIN_VALUE);
@@ -456,7 +471,7 @@ public final class FluvialRiverNetwork {
         for (int oi = 0; oi < orderSize; oi++) {
             int idx = order[oi];
             float depth = filledSurface[idx] - elevation[idx];
-            if (elevation[idx] <= SEA_LEVEL_METERS || depth < LAKE_MIN_DEPTH_M) continue;
+            if (elevation[idx] <= SEA_LEVEL_METERS || depth < tuning.lakeMinDepthMeters()) continue;
 
             int down = downstream[idx];
             int outlet;
@@ -486,7 +501,7 @@ public final class FluvialRiverNetwork {
         }
 
         for (BasinStats stats : basinStats.values()) {
-            stats.finish();
+            stats.finish(tuning);
         }
         return new LakeBasinAnalysis(outletByCell, basinStats);
     }
@@ -544,7 +559,8 @@ public final class FluvialRiverNetwork {
             byte[] hydrologyClasses,
             float[] externalRunoff,
             int height,
-            int width) {
+            int width,
+            HydrologyTuning tuning) {
         int n = elevation.length;
         long[] selectedStarts = newBitSet(n);
         long[] visible = newBitSet(n);
@@ -556,11 +572,11 @@ public final class FluvialRiverNetwork {
         for (int idx = 0; idx < n; idx++) {
             if (elevation[idx] <= SEA_LEVEL_METERS) continue;
             byte hydrologyClass = hydrologyClassAt(hydrologyClasses, idx);
-            float reliefFactor = localReliefFactor(idx, elevation, height, width);
+            float reliefFactor = localReliefFactor(idx, elevation, height, width, tuning);
             relief[idx] = quantizeUnit(reliefFactor);
 
             if (externalRunoff != null
-                    && externalRunoff[idx] >= MIN_VISIBLE_FLOW
+                    && externalRunoff[idx] >= tuning.minVisibleFlow()
                     && isLocalMaximum(idx, externalRunoff, height, width)) {
                 bitSet(selectedStarts, idx);
                 continue;
@@ -568,8 +584,8 @@ public final class FluvialRiverNetwork {
 
             boolean unclamped = hydrologyClassSkipsFlatlandClamping(hydrologyClass);
             float startFlow = unclamped
-                    ? RILL_FLOW * 0.72f
-                    : RILL_FLOW + (FLATLAND_START_FLOW - RILL_FLOW) * (1.0f - reliefFactor);
+                    ? tuning.rillFlow() * 0.72f
+                    : tuning.rillFlow() + (tuning.flatlandStartFlow() - tuning.rillFlow()) * (1.0f - reliefFactor);
             int minimumLength = unclamped ? 0 : Math.round(
                     FLATLAND_MIN_UPSTREAM_LENGTH_PX * (1.0f - reliefFactor));
             boolean candidate = sourceEligibleAccumulation[idx] >= startFlow
@@ -702,7 +718,8 @@ public final class FluvialRiverNetwork {
             int idx,
             float[] elevation,
             int height,
-            int width) {
+            int width,
+            HydrologyTuning tuning) {
         int row = idx / width;
         int col = idx - row * width;
         float minimum = elevation[idx];
@@ -716,7 +733,7 @@ public final class FluvialRiverNetwork {
                 maximum = Math.max(maximum, sample);
             }
         }
-        return smoothstep(FLAT_RELIEF_METERS, HIGH_RELIEF_METERS, maximum - minimum);
+        return smoothstep(tuning.flatReliefMeters(), tuning.highReliefMeters(), maximum - minimum);
     }
 
     public static byte hydrologyClassForBiome(short biome) {
@@ -803,7 +820,8 @@ public final class FluvialRiverNetwork {
             float[] waterSurfacePriority,
             int height,
             int width,
-            float pixelSizeM) {
+            float pixelSizeM,
+            HydrologyTuning tuning) {
         int n = height * width;
         for (int idx = 0; idx < n; idx++) {
             if (elevation[idx] <= SEA_LEVEL_METERS) continue;
@@ -813,18 +831,18 @@ public final class FluvialRiverNetwork {
             if (stats == null || !stats.visible) continue;
 
             float basinWater = stats.waterLevel - elevation[idx];
-            if (basinWater < LAKE_MIN_DEPTH_M) continue;
+            if (basinWater < tuning.lakeMinDepthMeters()) continue;
 
-            float flowGate = clamp01(accumulation[idx] / MIN_VISIBLE_FLOW);
+            float flowGate = clamp01(accumulation[idx] / tuning.minVisibleFlow());
             if (!stats.hasOutlet() && flowGate <= 0.05f && basinWater < 3.0f) continue;
             float visibleDepth = basinWater * (0.35f + 0.65f * flowGate);
-            visibleDepth = Math.max(LAKE_MIN_DEPTH_M, visibleDepth);
+            visibleDepth = Math.max(tuning.lakeMinDepthMeters(), visibleDepth);
             lake[idx] = Math.max(lake[idx], visibleDepth);
             waterSurface[idx] = stats.waterLevel;
             // River stamps may connect to a real spillway, but must not replace the stable basin level inside a lake.
             waterSurfacePriority[idx] = 2.0f;
 
-            float visibleDepthBlocks = 1.35f + Math.min(MAX_LAKE_DEPTH_BLOCKS - 1.35f,
+            float visibleDepthBlocks = 1.35f + Math.min(tuning.lakeMaxDepthBlocks() - 1.35f,
                     (float) Math.sqrt(Math.max(0.0f, visibleDepth / Math.max(1.0f, pixelSizeM))) * 2.2f);
             float bedDepth = visibleDepthBlocks * Math.max(1.0f, pixelSizeM);
             adjusted[idx] = Math.min(adjusted[idx], stats.waterLevel - bedDepth);
@@ -846,7 +864,8 @@ public final class FluvialRiverNetwork {
             float[] waterSurfacePriority,
             int height,
             int width,
-            float pixelSizeM) {
+            float pixelSizeM,
+            HydrologyTuning tuning) {
         int n = height * width;
         int activeCount = 0;
         for (int index = 0; index < n; index++) {
@@ -880,31 +899,31 @@ public final class FluvialRiverNetwork {
             float flow = accumulation[index];
             int down = downstream[index];
             float slope = slopeToDownstream(index, down, filledSurface, width, pixelSizeM);
-            float normalized = smoothstep(RILL_FLOW, MIN_VISIBLE_FLOW * 18.0f, flow);
+            float normalized = smoothstep(tuning.rillFlow(), tuning.minVisibleFlow() * 18.0f, flow);
             float highAltitude = smoothstep(650.0f, 2600.0f, elevation[index]);
             float headwater = 1.0f - normalized;
 
-            float hydraulicRadius = MIN_CHANNEL_RADIUS_PX
-                    + 0.34f * (float) Math.pow(Math.max(1.0f, flow / RILL_FLOW), 0.34)
+            float hydraulicRadius = tuning.channelMinRadiusPx()
+                    + 0.34f * (float) Math.pow(Math.max(1.0f, flow / tuning.rillFlow()), 0.34)
                     + 0.90f * (float) Math.pow(Math.max(0.0f, flow), 0.28);
             hydraulicRadius *= 1.0f - 0.48f * highAltitude * headwater;
             int streamRank = Math.max(1, strahlerOrder[index] & 0xFF);
             hydraulicRadius *= 1.0f + Math.min(0.55f, (streamRank - 1) * 0.11f);
             // Local tiles carry less in-window catchment area than the former large analysis window. Restore the
             // broad, navigable river profile while keeping the same discharge ordering and bounded maximum width.
-            hydraulicRadius *= CHANNEL_RADIUS_BOOST;
-            float minimumRadius = MIN_CHANNEL_RADIUS_PX + 0.38f * (float) Math.sqrt(normalized);
-            radius[slot] = Math.min(MAX_CHANNEL_RADIUS_PX, Math.max(minimumRadius, hydraulicRadius));
+            hydraulicRadius *= tuning.channelRadiusBoost();
+            float minimumRadius = tuning.channelMinRadiusPx() + 0.38f * (float) Math.sqrt(normalized);
+            radius[slot] = Math.min(tuning.channelMaxRadiusPx(), Math.max(minimumRadius, hydraulicRadius));
 
             float depthBlocks = 1.10f + 4.15f * normalized
                     + 0.55f * clamp01(slope * 240.0f);
-            depth[slot] = Math.min(MAX_CHANNEL_DEPTH_BLOCKS, depthBlocks) * Math.max(1.0f, pixelSizeM);
+            depth[slot] = Math.min(tuning.channelMaxDepthBlocks(), depthBlocks) * Math.max(1.0f, pixelSizeM);
             normalizedFlow[slot] = normalized;
         }
 
         CenterlineGeometry geometry = smoothCenterlineGeometry(
                 i0, j0, downstream, accumulation, radius, filledSurface,
-                activeCells, slotByCell, centerRow, centerCol, height, width, pixelSizeM);
+                activeCells, slotByCell, centerRow, centerCol, height, width, pixelSizeM, tuning);
 
         ChannelRasterizer rasterizer = new ChannelRasterizer(height, width);
         for (slot = 0; slot < activeCount; slot++) {
@@ -947,7 +966,8 @@ public final class FluvialRiverNetwork {
             float[] centerCol,
             int height,
             int width,
-            float pixelSizeM) {
+            float pixelSizeM,
+            HydrologyTuning tuning) {
         int activeCount = activeCells.length;
         int[] dominantUpstream = new int[activeCount];
         Arrays.fill(dominantUpstream, -1);
@@ -981,7 +1001,7 @@ public final class FluvialRiverNetwork {
                 setClampedCenter(
                         centerRow, centerCol, slot,
                         originalRow[slot], originalCol[slot], row, col,
-                        MAX_CENTERLINE_DISPLACEMENT_PX, height, width);
+                        tuning.channelMaxDisplacementPx(), height, width);
             }
         }
 
@@ -1008,7 +1028,7 @@ public final class FluvialRiverNetwork {
             setClampedCenter(
                     centerRow, centerCol, slot,
                     originalRow[slot], originalCol[slot], row, col,
-                    MAX_CENTERLINE_DISPLACEMENT_PX, height, width);
+                    tuning.channelMaxDisplacementPx(), height, width);
         }
 
         float[] tangentRow = new float[activeCount];
@@ -1538,7 +1558,7 @@ public final class FluvialRiverNetwork {
                     Math.max(0.0f, sourceEligibleAccumulation));
         }
 
-        void finish() {
+        void finish(HydrologyTuning tuning) {
             if (cellCount <= 0 || !Float.isFinite(spillLevel)) return;
             float inverseCount = 1.0f / cellCount;
             float meanTemperature = temperatureSum * inverseCount;
@@ -1547,7 +1567,7 @@ public final class FluvialRiverNetwork {
             float wetlandFraction = wetlandCells * inverseCount;
 
             float precipitationSupply = clamp01((meanPrecipitation - 250.0f) / 1150.0f);
-            float catchmentScale = MIN_VISIBLE_FLOW * Math.max(1.0f, (float) Math.sqrt(cellCount));
+            float catchmentScale = tuning.minVisibleFlow() * Math.max(1.0f, (float) Math.sqrt(cellCount));
             float inflowSupply = clamp01(maxAccumulation / Math.max(0.02f, catchmentScale));
             float supply = 0.55f * precipitationSupply + 0.45f * inflowSupply
                     + 0.12f * wetlandFraction;
@@ -1556,25 +1576,25 @@ public final class FluvialRiverNetwork {
                     meanTemperature, meanPrecipitation, meanPrecipitationCv);
             float balance = supply - loss;
 
-            reachesSpillway = hasOutlet() && balance >= MIN_SPILLING_LAKE_BALANCE;
+            reachesSpillway = hasOutlet() && balance >= tuning.lakeMinSpillingBalance();
             if (reachesSpillway) {
                 waterLevel = spillLevel;
             } else {
                 float retainedFraction = clamp(
-                        MIN_RETAINED_LAKE_FRACTION,
+                        tuning.lakeMinRetainedFraction(),
                         0.94f,
                         0.52f + balance * 0.72f);
                 float dropFraction = Math.min(
-                        MAX_ENDORHEIC_LEVEL_DROP_FRACTION,
+                        tuning.lakeMaxEndorheicDropFraction(),
                         1.0f - retainedFraction);
                 waterLevel = spillLevel - maxDepth * dropFraction;
             }
 
             float remainingDepth = maxDepth - Math.max(0.0f, spillLevel - waterLevel);
-            visible = remainingDepth >= LAKE_MIN_DEPTH_M
+            visible = remainingDepth >= tuning.lakeMinDepthMeters()
                     && (cellCount >= MIN_LAKE_CELLS
                     || remainingDepth >= 1.25f
-                    || maxAccumulation >= MIN_VISIBLE_FLOW);
+                    || maxAccumulation >= tuning.minVisibleFlow());
         }
 
         boolean hasOutlet() {

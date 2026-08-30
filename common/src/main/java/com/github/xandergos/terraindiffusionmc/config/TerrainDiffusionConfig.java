@@ -35,6 +35,24 @@ public final class TerrainDiffusionConfig {
     private static final int DEFAULT_HYDROLOGY_CACHE_MAX_ENTRIES = 5;
     private static final boolean DEFAULT_HYDROLOGY_DISK_CACHE_ENABLED = true;
     private static final int DEFAULT_HYDROLOGY_DISK_CACHE_MAX_MIB = 4096;
+
+    // Hydrology model tuning. These change the generated river network, so they are folded into the
+    // cache fingerprint; see HydrologyProvider.cacheFingerprint().
+    private static final float DEFAULT_HYDROLOGY_MIN_VISIBLE_FLOW = 0.18f;
+    private static final float DEFAULT_HYDROLOGY_RILL_FLOW = 0.08f;
+    private static final float DEFAULT_HYDROLOGY_FLATLAND_START_FLOW = 2.80f;
+    private static final float DEFAULT_HYDROLOGY_FLAT_RELIEF_METERS = 10.0f;
+    private static final float DEFAULT_HYDROLOGY_HIGH_RELIEF_METERS = 72.0f;
+    private static final float DEFAULT_HYDROLOGY_LAKE_MIN_DEPTH_METERS = 0.75f;
+    private static final float DEFAULT_HYDROLOGY_LAKE_MAX_DEPTH_BLOCKS = 8.0f;
+    private static final float DEFAULT_HYDROLOGY_LAKE_MIN_SPILLING_BALANCE = 0.20f;
+    private static final float DEFAULT_HYDROLOGY_LAKE_MIN_RETAINED_FRACTION = 0.10f;
+    private static final float DEFAULT_HYDROLOGY_LAKE_MAX_ENDORHEIC_DROP_FRACTION = 0.92f;
+    private static final float DEFAULT_HYDROLOGY_CHANNEL_MIN_RADIUS_PX = 0.30f;
+    private static final float DEFAULT_HYDROLOGY_CHANNEL_RADIUS_BOOST = 1.22f;
+    private static final float DEFAULT_HYDROLOGY_CHANNEL_MAX_RADIUS_PX = 8.0f;
+    private static final float DEFAULT_HYDROLOGY_CHANNEL_MAX_DEPTH_BLOCKS = 6.0f;
+    private static final float DEFAULT_HYDROLOGY_CHANNEL_MAX_DISPLACEMENT_PX = 0.48f;
     private static final boolean DEFAULT_PERFORMANCE_TELEMETRY_ENABLED = false;
     private static final boolean DEFAULT_PERFORMANCE_REPORT_FILE_ENABLED = false;
     private static final boolean DEFAULT_PERFORMANCE_VRAM_SAMPLING_ENABLED = false;
@@ -129,6 +147,110 @@ public final class TerrainDiffusionConfig {
                 throw new IllegalArgumentException(name + " must be between " + minimum + " and " + maximum);
             }
         }
+    }
+
+    /**
+     * Hydrology model tuning. Unlike {@link HardwareSettings} these values change the generated river
+     * network, so {@link #fingerprint()} feeds the hydrology cache discriminator: a world tuned with one
+     * set of values never reuses tiles built with another.
+     *
+     * <p>Passed explicitly into the network builder rather than read from global state, so regression
+     * tests stay deterministic and order-independent.</p>
+     */
+    public record HydrologyTuning(
+            float minVisibleFlow,
+            float rillFlow,
+            float flatlandStartFlow,
+            float flatReliefMeters,
+            float highReliefMeters,
+            float lakeMinDepthMeters,
+            float lakeMaxDepthBlocks,
+            float lakeMinSpillingBalance,
+            float lakeMinRetainedFraction,
+            float lakeMaxEndorheicDropFraction,
+            float channelMinRadiusPx,
+            float channelRadiusBoost,
+            float channelMaxRadiusPx,
+            float channelMaxDepthBlocks,
+            float channelMaxDisplacementPx) {
+
+        public static final HydrologyTuning DEFAULTS = new HydrologyTuning(
+                DEFAULT_HYDROLOGY_MIN_VISIBLE_FLOW,
+                DEFAULT_HYDROLOGY_RILL_FLOW,
+                DEFAULT_HYDROLOGY_FLATLAND_START_FLOW,
+                DEFAULT_HYDROLOGY_FLAT_RELIEF_METERS,
+                DEFAULT_HYDROLOGY_HIGH_RELIEF_METERS,
+                DEFAULT_HYDROLOGY_LAKE_MIN_DEPTH_METERS,
+                DEFAULT_HYDROLOGY_LAKE_MAX_DEPTH_BLOCKS,
+                DEFAULT_HYDROLOGY_LAKE_MIN_SPILLING_BALANCE,
+                DEFAULT_HYDROLOGY_LAKE_MIN_RETAINED_FRACTION,
+                DEFAULT_HYDROLOGY_LAKE_MAX_ENDORHEIC_DROP_FRACTION,
+                DEFAULT_HYDROLOGY_CHANNEL_MIN_RADIUS_PX,
+                DEFAULT_HYDROLOGY_CHANNEL_RADIUS_BOOST,
+                DEFAULT_HYDROLOGY_CHANNEL_MAX_RADIUS_PX,
+                DEFAULT_HYDROLOGY_CHANNEL_MAX_DEPTH_BLOCKS,
+                DEFAULT_HYDROLOGY_CHANNEL_MAX_DISPLACEMENT_PX);
+
+        public HydrologyTuning {
+            requireRange("Hydrology min visible flow", minVisibleFlow, 0.01f, 20.0f);
+            requireRange("Hydrology rill flow", rillFlow, 0.0f, 20.0f);
+            requireRange("Hydrology flatland start flow", flatlandStartFlow, 0.01f, 100.0f);
+            requireRange("Hydrology flat relief metres", flatReliefMeters, 0.5f, 500.0f);
+            requireRange("Hydrology high relief metres", highReliefMeters, 1.0f, 2000.0f);
+            // Floored at the encodeWaterField lake/river threshold: generation may be stricter than the
+            // tile format but never looser, or a shallower lake would encode as a river.
+            requireRange("Hydrology lake min depth metres", lakeMinDepthMeters, 0.75f, 64.0f);
+            requireRange("Hydrology lake max depth blocks", lakeMaxDepthBlocks, 1.0f, 128.0f);
+            requireRange("Hydrology lake min spilling balance", lakeMinSpillingBalance, 0.0f, 1.0f);
+            requireRange("Hydrology lake min retained fraction", lakeMinRetainedFraction, 0.0f, 1.0f);
+            requireRange("Hydrology lake max endorheic drop fraction", lakeMaxEndorheicDropFraction, 0.0f, 1.0f);
+            requireRange("Hydrology channel min radius px", channelMinRadiusPx, 0.05f, 64.0f);
+            requireRange("Hydrology channel radius boost", channelRadiusBoost, 0.1f, 10.0f);
+            requireRange("Hydrology channel max radius px", channelMaxRadiusPx, 0.5f, 128.0f);
+            requireRange("Hydrology channel max depth blocks", channelMaxDepthBlocks, 1.0f, 128.0f);
+            requireRange("Hydrology channel max displacement px", channelMaxDisplacementPx, 0.0f, 16.0f);
+
+            if (rillFlow > minVisibleFlow) {
+                throw new IllegalArgumentException("Hydrology rill flow must not exceed min visible flow");
+            }
+            if (channelMinRadiusPx > channelMaxRadiusPx) {
+                throw new IllegalArgumentException("Hydrology channel min radius must not exceed max radius");
+            }
+            if (flatReliefMeters >= highReliefMeters) {
+                throw new IllegalArgumentException("Hydrology flat relief must be below high relief");
+            }
+        }
+
+        /**
+         * Cache discriminator. Empty while every value is default, so worlds that never touch these knobs
+         * keep reusing tiles generated before the settings existed.
+         */
+        public String fingerprint() {
+            if (DEFAULTS.equals(this)) return "";
+            int hash = 0x811c9dc5;
+            for (float value : new float[]{
+                    minVisibleFlow, rillFlow, flatlandStartFlow, flatReliefMeters, highReliefMeters,
+                    lakeMinDepthMeters, lakeMaxDepthBlocks, lakeMinSpillingBalance,
+                    lakeMinRetainedFraction, lakeMaxEndorheicDropFraction,
+                    channelMinRadiusPx, channelRadiusBoost, channelMaxRadiusPx,
+                    channelMaxDepthBlocks, channelMaxDisplacementPx}) {
+                int bits = Float.floatToIntBits(value);
+                for (int shift = 0; shift < 32; shift += 8) {
+                    hash = (hash ^ ((bits >>> shift) & 0xFF)) * 0x01000193;
+                }
+            }
+            return "-x" + String.format(Locale.ROOT, "%08x", hash);
+        }
+
+        private static void requireRange(String name, float value, float minimum, float maximum) {
+            if (!Float.isFinite(value) || value < minimum || value > maximum) {
+                throw new IllegalArgumentException(name + " must be between " + minimum + " and " + maximum);
+            }
+        }
+    }
+
+    public static HydrologyTuning hydrologyTuning() {
+        return SETTINGS.hydrologyTuning;
     }
 
     public static HardwareSettings hardwareSettings() {
@@ -360,6 +482,7 @@ public final class TerrainDiffusionConfig {
                 readHydrologyDiskCacheEnabled(properties, overrides),
                 positiveMibToBytes(properties, "hydrology.disk_cache.max_mib", DEFAULT_HYDROLOGY_DISK_CACHE_MAX_MIB),
                 sanitizeSimpleValue(readRawString(properties, "hydrology.disk_cache.namespace", "default"), "default"),
+                readHydrologyTuning(properties),
                 readBoolean(properties, "performance.enabled", DEFAULT_PERFORMANCE_TELEMETRY_ENABLED),
                 readBoolean(properties, "performance.report_file.enabled", DEFAULT_PERFORMANCE_REPORT_FILE_ENABLED),
                 validatedRelativePath(properties, "performance.report_file", DEFAULT_PERFORMANCE_REPORT_FILE),
@@ -370,6 +493,49 @@ public final class TerrainDiffusionConfig {
                 readBoundedPositiveInt(properties, "performance.vram_sample_interval_ms",
                         DEFAULT_PERFORMANCE_VRAM_SAMPLE_INTERVAL_MS, 100, 10_000)
         );
+    }
+
+    /**
+     * Reads the hydrology model knobs. A rejected combination warns and falls back to the stock model
+     * rather than failing world load, matching how every other invalid value here is handled.
+     */
+    private static HydrologyTuning readHydrologyTuning(Properties properties) {
+        try {
+            return new HydrologyTuning(
+                    readBoundedFloat(properties, "hydrology.flow.min_visible",
+                            DEFAULT_HYDROLOGY_MIN_VISIBLE_FLOW, 0.01f, 20.0f),
+                    readBoundedFloat(properties, "hydrology.flow.rill",
+                            DEFAULT_HYDROLOGY_RILL_FLOW, 0.0f, 20.0f),
+                    readBoundedFloat(properties, "hydrology.flow.flatland_start",
+                            DEFAULT_HYDROLOGY_FLATLAND_START_FLOW, 0.01f, 100.0f),
+                    readBoundedFloat(properties, "hydrology.relief.flat_meters",
+                            DEFAULT_HYDROLOGY_FLAT_RELIEF_METERS, 0.5f, 500.0f),
+                    readBoundedFloat(properties, "hydrology.relief.high_meters",
+                            DEFAULT_HYDROLOGY_HIGH_RELIEF_METERS, 1.0f, 2000.0f),
+                    readBoundedFloat(properties, "hydrology.lake.min_depth_meters",
+                            DEFAULT_HYDROLOGY_LAKE_MIN_DEPTH_METERS, 0.75f, 64.0f),
+                    readBoundedFloat(properties, "hydrology.lake.max_depth_blocks",
+                            DEFAULT_HYDROLOGY_LAKE_MAX_DEPTH_BLOCKS, 1.0f, 128.0f),
+                    readBoundedFloat(properties, "hydrology.lake.min_spilling_balance",
+                            DEFAULT_HYDROLOGY_LAKE_MIN_SPILLING_BALANCE, 0.0f, 1.0f),
+                    readBoundedFloat(properties, "hydrology.lake.min_retained_fraction",
+                            DEFAULT_HYDROLOGY_LAKE_MIN_RETAINED_FRACTION, 0.0f, 1.0f),
+                    readBoundedFloat(properties, "hydrology.lake.max_endorheic_drop_fraction",
+                            DEFAULT_HYDROLOGY_LAKE_MAX_ENDORHEIC_DROP_FRACTION, 0.0f, 1.0f),
+                    readBoundedFloat(properties, "hydrology.channel.min_radius_px",
+                            DEFAULT_HYDROLOGY_CHANNEL_MIN_RADIUS_PX, 0.05f, 64.0f),
+                    readBoundedFloat(properties, "hydrology.channel.radius_boost",
+                            DEFAULT_HYDROLOGY_CHANNEL_RADIUS_BOOST, 0.1f, 10.0f),
+                    readBoundedFloat(properties, "hydrology.channel.max_radius_px",
+                            DEFAULT_HYDROLOGY_CHANNEL_MAX_RADIUS_PX, 0.5f, 128.0f),
+                    readBoundedFloat(properties, "hydrology.channel.max_depth_blocks",
+                            DEFAULT_HYDROLOGY_CHANNEL_MAX_DEPTH_BLOCKS, 1.0f, 128.0f),
+                    readBoundedFloat(properties, "hydrology.channel.max_centerline_displacement_px",
+                            DEFAULT_HYDROLOGY_CHANNEL_MAX_DISPLACEMENT_PX, 0.0f, 16.0f));
+        } catch (IllegalArgumentException exception) {
+            warn("Invalid hydrology tuning: " + exception.getMessage() + ", using defaults");
+            return HydrologyTuning.DEFAULTS;
+        }
     }
 
     private static void loadDefaults(Properties properties) {
@@ -569,6 +735,24 @@ public final class TerrainDiffusionConfig {
         return value;
     }
 
+    private static float readBoundedFloat(Properties properties, String key, float defaultValue,
+                                          float minimum, float maximum) {
+        String raw = properties.getProperty(key);
+        if (raw == null) return defaultValue;
+        float value;
+        try {
+            value = Float.parseFloat(raw.trim());
+        } catch (NumberFormatException exception) {
+            warn("Invalid float for " + key + ": " + raw + ", using " + defaultValue);
+            return defaultValue;
+        }
+        if (!Float.isFinite(value) || value < minimum || value > maximum) {
+            warn("Invalid value for " + key + ": " + value + ", using " + defaultValue);
+            return defaultValue;
+        }
+        return value;
+    }
+
     private static long positiveMibToBytes(Properties properties, String key, int defaultMib) {
         return (long) readPositiveInt(properties, key, defaultMib) * 1024L * 1024L;
     }
@@ -669,6 +853,7 @@ public final class TerrainDiffusionConfig {
             boolean hydrologyDiskCacheEnabled,
             long hydrologyDiskCacheMaxBytes,
             String hydrologyDiskCacheNamespace,
+            HydrologyTuning hydrologyTuning,
             boolean performanceTelemetryEnabled,
             boolean performanceReportFileEnabled,
             String performanceReportFile,
