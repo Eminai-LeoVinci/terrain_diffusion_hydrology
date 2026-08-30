@@ -43,6 +43,25 @@ public final class FluvialRiverNetwork {
     private static final float CHANNEL_SAMPLE_STEP_PX = 0.20f;
     private static final float EPS = 1e-5f;
 
+    /**
+     * Growth passes for meander migration. Migration is proportional to curvature, so a bend grows
+     * geometrically and needs enough passes to develop from the near-straight smoothed flow path; the
+     * displacement clamp is what stops it, not this count.
+     */
+    private static final int MEANDER_MIGRATION_PASSES = 18;
+    /** Per-pass ceiling, so one sharp corner cannot bolt outward and kink the centre-line. */
+    private static final float MEANDER_MAX_STEP_PX = 0.50f;
+    /** Relaxation blended in after each migration pass, keeping grown bends smooth instead of sawtoothed. */
+    private static final float MEANDER_RELAXATION = 0.05f;
+    /**
+     * Per-pass nucleation nudge. Migration is proportional to curvature, so a mathematically straight
+     * reach stays straight forever; real channels are knocked off line by bank heterogeneity. This supplies
+     * that perturbation deterministically, and the curvature term grows it into a bend.
+     */
+    private static final float MEANDER_SEED_PX = 0.05f;
+    /** Chain half-length the curvature stencil spans, in cells. Sets the meander wavelength. */
+    private static final int MEANDER_SPAN = 7;
+
     private static final int[] DR = {-1,-1,-1, 0,0, 1,1,1};
     private static final int[] DC = {-1, 0, 1,-1,1,-1,0,1};
     private static final float[] DIST = {
@@ -950,7 +969,7 @@ public final class FluvialRiverNetwork {
     }
 
     /**
-     * Smooth shared drainage nodes, add a small deterministic low-slope meander, then derive Hermite tangents.
+     * Smooth shared drainage nodes, grow low-gradient meanders, then derive Hermite tangents.
      * Geometry arrays are indexed by active channel slot rather than by every DEM cell.
      */
     private static CenterlineGeometry smoothCenterlineGeometry(
@@ -1029,6 +1048,98 @@ public final class FluvialRiverNetwork {
                     centerRow, centerCol, slot,
                     originalRow[slot], originalCol[slot], row, col,
                     tuning.channelMaxDisplacementPx(), height, width);
+        }
+
+        // Curvature-driven meander migration. The noise pass above only jitters the line, which cannot
+        // produce sustained bends; a meander grows because the current drives into the outer bank and the
+        // apex migrates along its own curvature. Amplifying the existing offset does that, and the
+        // displacement clamp bounds the result, so bends widen without ever leaving their valley.
+        float meanderRate = tuning.channelMeanderRate();
+        if (meanderRate > 0.0f) {
+            // Curvature has to be measured over a meander-length baseline, not between touching cells.
+            // Adjacent samples on a long, smooth bend are very nearly collinear, so a one-cell stencil
+            // reads almost no curvature and only ever grows single-cell wiggles, which the relaxation
+            // then flattens. Walking MEANDER_SPAN cells up and down the chain measures the bend itself.
+            // Chain topology is fixed, so this is computed once and reused by every pass.
+            int[] upFar = new int[activeCount];
+            int[] downFar = new int[activeCount];
+            for (int slot = 0; slot < activeCount; slot++) {
+                int cursor = slot;
+                for (int step = 0; step < MEANDER_SPAN; step++) {
+                    int next = dominantUpstream[cursor];
+                    if (next < 0) break;
+                    cursor = next;
+                }
+                upFar[slot] = cursor == slot ? -1 : cursor;
+
+                cursor = slot;
+                for (int step = 0; step < MEANDER_SPAN; step++) {
+                    int down = downstream[activeCells[cursor]];
+                    int nextSlot = down >= 0 && down < slotByCell.length ? slotByCell[down] - 1 : -1;
+                    if (nextSlot < 0) break;
+                    cursor = nextSlot;
+                }
+                downFar[slot] = cursor == slot ? -1 : cursor;
+            }
+
+            for (int iteration = 0; iteration < MEANDER_MIGRATION_PASSES; iteration++) {
+                float[] sourceRow = centerRow.clone();
+                float[] sourceCol = centerCol.clone();
+                for (int slot = 0; slot < activeCount; slot++) {
+                    int index = activeCells[slot];
+                    int down = downstream[index];
+                    int downSlot = down >= 0 && down < slotByCell.length ? slotByCell[down] - 1 : -1;
+                    int upSpan = upFar[slot];
+                    int downSpan = downFar[slot];
+                    if (downSlot < 0 || upSpan < 0 || downSpan < 0) continue;
+
+                    float runRow = sourceRow[downSlot] - sourceRow[slot];
+                    float runCol = sourceCol[downSlot] - sourceCol[slot];
+                    float run = (float) Math.sqrt(runRow * runRow + runCol * runCol);
+                    if (run < EPS) continue;
+
+                    // Steep reaches stay incised in bedrock; meandering belongs to low-gradient floors.
+                    float slope = Math.max(0.0f,
+                            (filledSurface[index] - filledSurface[down])
+                                    / (run * Math.max(1.0f, pixelSizeM)));
+                    float lowland = 1.0f - smoothstep(0.0008f, 0.018f, slope);
+                    if (lowland <= 0.0f) continue;
+
+                    // Bend amplitude scales with the channel, so a trunk river swings wider than a creek.
+                    float sizeFactor = 0.55f + 0.45f * clamp01(radius[slot] / 3.0f);
+                    float drive = meanderRate * lowland * sizeFactor;
+
+                    // Nucleation: knock the line off centre so there is something to amplify. Without it a
+                    // straight valley floor stays straight, because migration scales with curvature.
+                    float seed = smoothValueNoise(
+                            i0 + sourceRow[slot] * 0.5f, j0 + sourceCol[slot] * 0.5f, 7.0f);
+                    float targetRow = sourceRow[slot] - runCol / run * seed * MEANDER_SEED_PX * drive;
+                    float targetCol = sourceCol[slot] + runRow / run * seed * MEANDER_SEED_PX * drive;
+
+                    // Discrete curvature over the span stencil: how far this apex sits off the chord joining
+                    // its far neighbours. Migrating along it amplifies a real bend instead of inventing one.
+                    float curveRow = sourceRow[slot] - (sourceRow[upSpan] + sourceRow[downSpan]) * 0.5f;
+                    float curveCol = sourceCol[slot] - (sourceCol[upSpan] + sourceCol[downSpan]) * 0.5f;
+                    float curvature = (float) Math.sqrt(curveRow * curveRow + curveCol * curveCol);
+                    if (curvature >= EPS) {
+                        float step = drive * Math.min(curvature, MEANDER_MAX_STEP_PX);
+                        targetRow += curveRow / curvature * step;
+                        targetCol += curveCol / curvature * step;
+                    }
+
+                    // Then relax back toward the neighbours' chord. Migration alone drives every apex into
+                    // the clamp and leaves a sawtooth; relaxation keeps the grown line a smooth curve, and
+                    // the balance between the two sets the meander wavelength.
+                    float chordRow = (sourceRow[upSpan] + sourceRow[downSpan]) * 0.5f;
+                    float chordCol = (sourceCol[upSpan] + sourceCol[downSpan]) * 0.5f;
+                    setClampedCenter(
+                            centerRow, centerCol, slot,
+                            originalRow[slot], originalCol[slot],
+                            targetRow + (chordRow - targetRow) * MEANDER_RELAXATION,
+                            targetCol + (chordCol - targetCol) * MEANDER_RELAXATION,
+                            tuning.channelMaxDisplacementPx(), height, width);
+                }
+            }
         }
 
         float[] tangentRow = new float[activeCount];

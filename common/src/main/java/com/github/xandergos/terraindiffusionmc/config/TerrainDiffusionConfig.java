@@ -52,7 +52,10 @@ public final class TerrainDiffusionConfig {
     private static final float DEFAULT_HYDROLOGY_CHANNEL_RADIUS_BOOST = 1.22f;
     private static final float DEFAULT_HYDROLOGY_CHANNEL_MAX_RADIUS_PX = 8.0f;
     private static final float DEFAULT_HYDROLOGY_CHANNEL_MAX_DEPTH_BLOCKS = 6.0f;
-    private static final float DEFAULT_HYDROLOGY_CHANNEL_MAX_DISPLACEMENT_PX = 0.48f;
+    // Raised from the original 0.48: that pinned the drawn centre-line to the flow path and left rivers
+    // visibly straight. Meander migration needs room to move before a bend is worth anything.
+    private static final float DEFAULT_HYDROLOGY_CHANNEL_MAX_DISPLACEMENT_PX = 3.20f;
+    private static final float DEFAULT_HYDROLOGY_CHANNEL_MEANDER_RATE = 0.55f;
     private static final boolean DEFAULT_PERFORMANCE_TELEMETRY_ENABLED = false;
     private static final boolean DEFAULT_PERFORMANCE_REPORT_FILE_ENABLED = false;
     private static final boolean DEFAULT_PERFORMANCE_VRAM_SAMPLING_ENABLED = false;
@@ -172,7 +175,8 @@ public final class TerrainDiffusionConfig {
             float channelRadiusBoost,
             float channelMaxRadiusPx,
             float channelMaxDepthBlocks,
-            float channelMaxDisplacementPx) {
+            float channelMaxDisplacementPx,
+            float channelMeanderRate) {
 
         public static final HydrologyTuning DEFAULTS = new HydrologyTuning(
                 DEFAULT_HYDROLOGY_MIN_VISIBLE_FLOW,
@@ -189,7 +193,8 @@ public final class TerrainDiffusionConfig {
                 DEFAULT_HYDROLOGY_CHANNEL_RADIUS_BOOST,
                 DEFAULT_HYDROLOGY_CHANNEL_MAX_RADIUS_PX,
                 DEFAULT_HYDROLOGY_CHANNEL_MAX_DEPTH_BLOCKS,
-                DEFAULT_HYDROLOGY_CHANNEL_MAX_DISPLACEMENT_PX);
+                DEFAULT_HYDROLOGY_CHANNEL_MAX_DISPLACEMENT_PX,
+                DEFAULT_HYDROLOGY_CHANNEL_MEANDER_RATE);
 
         public HydrologyTuning {
             requireRange("Hydrology min visible flow", minVisibleFlow, 0.01f, 20.0f);
@@ -209,6 +214,7 @@ public final class TerrainDiffusionConfig {
             requireRange("Hydrology channel max radius px", channelMaxRadiusPx, 0.5f, 128.0f);
             requireRange("Hydrology channel max depth blocks", channelMaxDepthBlocks, 1.0f, 128.0f);
             requireRange("Hydrology channel max displacement px", channelMaxDisplacementPx, 0.0f, 16.0f);
+            requireRange("Hydrology channel meander rate", channelMeanderRate, 0.0f, 1.0f);
 
             if (rillFlow > minVisibleFlow) {
                 throw new IllegalArgumentException("Hydrology rill flow must not exceed min visible flow");
@@ -233,7 +239,7 @@ public final class TerrainDiffusionConfig {
                     lakeMinDepthMeters, lakeMaxDepthBlocks, lakeMinSpillingBalance,
                     lakeMinRetainedFraction, lakeMaxEndorheicDropFraction,
                     channelMinRadiusPx, channelRadiusBoost, channelMaxRadiusPx,
-                    channelMaxDepthBlocks, channelMaxDisplacementPx}) {
+                    channelMaxDepthBlocks, channelMaxDisplacementPx, channelMeanderRate}) {
                 int bits = Float.floatToIntBits(value);
                 for (int shift = 0; shift < 32; shift += 8) {
                     hash = (hash ^ ((bits >>> shift) & 0xFF)) * 0x01000193;
@@ -531,7 +537,9 @@ public final class TerrainDiffusionConfig {
                     readBoundedFloat(properties, "hydrology.channel.max_depth_blocks",
                             DEFAULT_HYDROLOGY_CHANNEL_MAX_DEPTH_BLOCKS, 1.0f, 128.0f),
                     readBoundedFloat(properties, "hydrology.channel.max_centerline_displacement_px",
-                            DEFAULT_HYDROLOGY_CHANNEL_MAX_DISPLACEMENT_PX, 0.0f, 16.0f));
+                            DEFAULT_HYDROLOGY_CHANNEL_MAX_DISPLACEMENT_PX, 0.0f, 16.0f),
+                    readBoundedFloat(properties, "hydrology.channel.meander_rate",
+                            DEFAULT_HYDROLOGY_CHANNEL_MEANDER_RATE, 0.0f, 1.0f));
         } catch (IllegalArgumentException exception) {
             warn("Invalid hydrology tuning: " + exception.getMessage() + ", using defaults");
             return HydrologyTuning.DEFAULTS;

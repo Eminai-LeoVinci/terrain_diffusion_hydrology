@@ -1,6 +1,7 @@
 package com.github.xandergos.terraindiffusionmc.hydrology;
 
 import com.github.xandergos.terraindiffusionmc.biome.TerrainBiomeCatalog;
+import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
 
 import java.util.Arrays;
 
@@ -30,7 +31,120 @@ public final class FluvialRiverNetworkRegressionTest {
         climateBalanceControlsLakeOutlets();
         warmClimateLossIsContinuous();
         connectedLakeUsesOneWaterPlane();
+        meanderingBendsTheChannelWithoutBreakingIt();
         System.out.println("FluvialRiverNetwork regression smoke test passed.");
+    }
+
+    /**
+     * Meander migration must actually bend a lowland channel, and must do it by curving the centre-line
+     * rather than by smearing the channel sideways. Sinuosity climbing while the wetted cell count stays
+     * put is what separates a real bend from a wider straight river.
+     */
+    private static void meanderingBendsTheChannelWithoutBreakingIt() {
+        float[] elevation = new float[CELLS];
+        for (int row = 0; row < HEIGHT; row++) {
+            for (int col = 0; col < WIDTH; col++) {
+                elevation[row * WIDTH + col] = (float) (900.0 - row * 1.15
+                        + Math.abs(col - WIDTH * 0.5) * 0.85);
+            }
+        }
+        float[] climate = climate(12.0f, 2_100.0f, 0.6f);
+        short[] biomes = filledBiomes(TerrainBiomeCatalog.PLAINS);
+
+        FluvialRiverNetwork.RiverResult straight = FluvialRiverNetwork.buildWithClasses(
+                0, 0, elevation, climate, null, null, HEIGHT, WIDTH, PIXEL_SIZE_METRES,
+                meanderTuning(0.0f));
+        FluvialRiverNetwork.RiverResult meandered = FluvialRiverNetwork.buildWithClasses(
+                0, 0, elevation, climate, null, null, HEIGHT, WIDTH, PIXEL_SIZE_METRES,
+                TerrainDiffusionConfig.HydrologyTuning.DEFAULTS);
+
+        // This valley floor is mathematically straight, so the stock centre-line scores exactly 1.0 and
+        // any sinuosity at all has to have been nucleated and grown. An absolute margin is used rather
+        // than a ratio: the baseline is 1.0 by construction, which makes a ratio needlessly delicate.
+        double straightSinuosity = sinuosity(straight);
+        double meanderedSinuosity = sinuosity(meandered);
+        require(meanderedSinuosity > straightSinuosity + 0.03,
+                "Meander migration did not bend the channel: " + straightSinuosity
+                        + " -> " + meanderedSinuosity);
+
+        // A pinned-apex failure widens the river instead of curving it, so guard the wetted area too.
+        int straightCells = countVisibleRiver(straight, null, (short) -1);
+        int meanderedCells = countVisibleRiver(meandered, null, (short) -1);
+        require(meanderedCells < straightCells * 1.25,
+                "Meandering smeared the channel sideways rather than bending it: "
+                        + straightCells + " -> " + meanderedCells);
+
+        // Second difference of the centre-line stays sub-pixel; a sawtooth would be far larger.
+        require(centerlineRoughness(meandered) < 1.5,
+                "Meandered centre-line is kinked rather than smoothly curved");
+
+        require(biomes.length == CELLS, "biome grid sizing changed");
+    }
+
+    private static TerrainDiffusionConfig.HydrologyTuning meanderTuning(float rate) {
+        TerrainDiffusionConfig.HydrologyTuning d = TerrainDiffusionConfig.HydrologyTuning.DEFAULTS;
+        return new TerrainDiffusionConfig.HydrologyTuning(
+                d.minVisibleFlow(), d.rillFlow(), d.flatlandStartFlow(), d.flatReliefMeters(),
+                d.highReliefMeters(), d.lakeMinDepthMeters(), d.lakeMaxDepthBlocks(),
+                d.lakeMinSpillingBalance(), d.lakeMinRetainedFraction(),
+                d.lakeMaxEndorheicDropFraction(), d.channelMinRadiusPx(), d.channelRadiusBoost(),
+                d.channelMaxRadiusPx(), d.channelMaxDepthBlocks(), d.channelMaxDisplacementPx(), rate);
+    }
+
+    /** Per-row centre of mass path length divided by its straight-line length. */
+    private static double sinuosity(FluvialRiverNetwork.RiverResult result) {
+        double[] centre = new double[HEIGHT];
+        boolean[] wet = rowCentres(result, centre);
+        double path = 0.0;
+        int first = -1;
+        int last = -1;
+        double previous = 0.0;
+        boolean started = false;
+        for (int row = 0; row < HEIGHT; row++) {
+            if (!wet[row]) continue;
+            if (first < 0) first = row;
+            last = row;
+            if (started) {
+                double dc = centre[row] - previous;
+                path += Math.sqrt(1.0 + dc * dc);
+            }
+            previous = centre[row];
+            started = true;
+        }
+        return first < 0 || last == first ? 1.0 : path / (last - first);
+    }
+
+    private static double centerlineRoughness(FluvialRiverNetwork.RiverResult result) {
+        double[] centre = new double[HEIGHT];
+        boolean[] wet = rowCentres(result, centre);
+        double total = 0.0;
+        int samples = 0;
+        for (int row = 1; row < HEIGHT - 1; row++) {
+            if (!wet[row - 1] || !wet[row] || !wet[row + 1]) continue;
+            total += Math.abs(centre[row - 1] - 2.0 * centre[row] + centre[row + 1]);
+            samples++;
+        }
+        return samples == 0 ? 0.0 : total / samples;
+    }
+
+    private static boolean[] rowCentres(FluvialRiverNetwork.RiverResult result, double[] centre) {
+        boolean[] wet = new boolean[HEIGHT];
+        float[] strength = result.riverStrength();
+        for (int row = 0; row < HEIGHT; row++) {
+            double weighted = 0.0;
+            double total = 0.0;
+            for (int col = 0; col < WIDTH; col++) {
+                float value = strength[row * WIDTH + col];
+                if (value < 0.02f) continue;
+                weighted += col * value;
+                total += value;
+            }
+            if (total > 0.0) {
+                centre[row] = weighted / total;
+                wet[row] = true;
+            }
+        }
+        return wet;
     }
 
     private static void flatlandHeadwatersAreClampedButWetlandsAreNot() {
