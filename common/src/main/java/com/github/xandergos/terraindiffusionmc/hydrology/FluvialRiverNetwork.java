@@ -61,6 +61,8 @@ public final class FluvialRiverNetwork {
     private static final float MEANDER_SEED_PX = 0.05f;
     /** Chain half-length the curvature stencil spans, in cells. Sets the meander wavelength. */
     private static final int MEANDER_SPAN = 7;
+    /** Lake depth above which a cell counts as standing water and stops meandering. */
+    private static final float LAKE_QUIESCENT_DEPTH_M = 0.01f;
 
     private static final int[] DR = {-1,-1,-1, 0,0, 1,1,1};
     private static final int[] DC = {-1, 0, 1,-1,1,-1,0,1};
@@ -219,7 +221,7 @@ public final class FluvialRiverNetwork {
             carveChannels(
                     i0, j0, elevation, flood.filledSurface, flood.downstream, runoff.total(), visibleChannels,
                     strahlerOrder, adjustedElevation, river, waterSurface, waterSurfacePriority,
-                    height, width, pixelSizeM, tuning);
+                    lake, height, width, pixelSizeM, tuning);
             softenChannelBanks(adjustedElevation, river, height, width);
         }
 
@@ -881,6 +883,7 @@ public final class FluvialRiverNetwork {
             float[] river,
             float[] waterSurface,
             float[] waterSurfacePriority,
+            float[] lake,
             int height,
             int width,
             float pixelSizeM,
@@ -941,7 +944,7 @@ public final class FluvialRiverNetwork {
         }
 
         CenterlineGeometry geometry = smoothCenterlineGeometry(
-                i0, j0, downstream, accumulation, radius, filledSurface,
+                i0, j0, downstream, accumulation, radius, filledSurface, lake,
                 activeCells, slotByCell, centerRow, centerCol, height, width, pixelSizeM, tuning);
 
         ChannelRasterizer rasterizer = new ChannelRasterizer(height, width);
@@ -979,6 +982,7 @@ public final class FluvialRiverNetwork {
             float[] accumulation,
             float[] radius,
             float[] filledSurface,
+            float[] lake,
             int[] activeCells,
             int[] slotByCell,
             float[] centerRow,
@@ -1087,6 +1091,13 @@ public final class FluvialRiverNetwork {
                 float[] sourceCol = centerCol.clone();
                 for (int slot = 0; slot < activeCount; slot++) {
                     int index = activeCells[slot];
+
+                    // A river does not meander across standing water. Inside a lake the filled surface is
+                    // perfectly flat, so the low-gradient gate below reads maximum drive there -- exactly
+                    // backwards. Migrating here would drag the channel stamp around the lake bed and cut a
+                    // spurious trench across it.
+                    if (lake[index] > LAKE_QUIESCENT_DEPTH_M) continue;
+
                     int down = downstream[index];
                     int downSlot = down >= 0 && down < slotByCell.length ? slotByCell[down] - 1 : -1;
                     int upSpan = upFar[slot];
